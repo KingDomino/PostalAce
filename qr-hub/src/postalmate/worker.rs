@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_TIMER,
 };
 
-use crate::config::PostalMateConfig;
+use crate::config::{AppConfig, PostalMateConfig};
 use crate::postalmate::bridge::{
     bring_window_to_front, execute_inject_tracking, find_window_by_title, get_window_rect,
     hide_window, hwnd, is_grid_popup_open, show_window_and_focus, translate_vk_to_string,
@@ -54,9 +54,10 @@ use crate::postalmate::update_banner::{
     UPDATE_BANNER_WIDTH,
 };
 use crate::postalmate::{
-    is_streaming_qr_prefix, PostalMateCommand, PostalMateEvent, PostalMateStatus,
-    UpdateBannerVisual,
+    is_streaming_qr_prefix, PostalMateCommand, PostalMateEvent, PostalMateRuntime,
+    PostalMateStatus, UpdateBannerVisual,
 };
+use crate::updater::UpdateController;
 
 const POLL_TIMER_ID: usize = 0x5050_524F; // "PPRO"
 const APP_WINDOW_TITLE: &str = "Postal Pro";
@@ -97,6 +98,9 @@ struct WorkerState {
     tray: Option<TrayIcon>,
     app_hwnd: isize,
     main_window_should_be_visible: bool,
+    ui_visible: Arc<AtomicBool>,
+    allow_exit: Arc<AtomicBool>,
+    updater: Option<UpdateController>,
     qr_hub_open: bool,
     qr_hub_grace_until: Option<Instant>,
     last_qr_hub_inject_at: Option<Instant>,
@@ -129,6 +133,16 @@ impl WorkerState {
         }
     }
 
+    /// Persists PostalMate tray/overlay changes straight to `config.json` even while the
+    /// main eframe window is hidden in the system tray, then forwards the updated config
+    /// to keep the UI's in-memory copy synchronized.
+    fn persist_and_emit_config(&self) {
+        let mut loaded = AppConfig::load_with_existing_flag().config;
+        loaded.postalmate = self.config.clone();
+        let _ = loaded.save();
+        self.emit(PostalMateEvent::ConfigUpdated(self.config.clone()));
+    }
+
     fn set_hud_msg(&mut self, msg: impl Into<String>) {
         self.hud_message = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
     }
@@ -147,6 +161,7 @@ impl WorkerState {
 
     fn summon_main_window(&mut self, event: PostalMateEvent, hud_msg: Option<&str>) {
         self.main_window_should_be_visible = true;
+        self.ui_visible.store(true, Ordering::SeqCst);
         let is_qr_hub = matches!(event, PostalMateEvent::SummonQrHub);
         self.qr_hub_open = is_qr_hub;
         if is_qr_hub {
@@ -166,6 +181,7 @@ impl WorkerState {
 
     fn hide_main_window(&mut self) {
         self.main_window_should_be_visible = false;
+        self.ui_visible.store(false, Ordering::SeqCst);
         self.qr_hub_open = false;
         self.qr_hub_grace_until = None;
         self.last_qr_hub_inject_at = None;
@@ -322,8 +338,16 @@ pub fn run(
     initial_config: PostalMateConfig,
     cmd_rx: Receiver<PostalMateCommand>,
     evt_tx: Sender<PostalMateEvent>,
-    wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+    runtime: PostalMateRuntime,
 ) {
+    let PostalMateRuntime {
+        start_hidden_in_tray,
+        ui_visible,
+        allow_exit,
+        shutdown_done,
+        updater,
+        wake_ui,
+    } = runtime;
     let hud = HudWindow::create();
     let qr_alias_btn = QrAliasButtonWindow::create();
     let settings_btn = SettingsButtonWindow::create();
@@ -372,7 +396,10 @@ pub fn run(
         pmtools_btn,
         tray,
         app_hwnd: 0,
-        main_window_should_be_visible: false,
+        main_window_should_be_visible: !start_hidden_in_tray,
+        ui_visible,
+        allow_exit,
+        updater,
         qr_hub_open: false,
         qr_hub_grace_until: None,
         last_qr_hub_inject_at: None,
@@ -446,6 +473,7 @@ pub fn run(
             }
         }
     });
+    shutdown_done.store(true, Ordering::SeqCst);
 }
 
 fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
@@ -582,6 +610,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                 }
                 PostalMateCommand::ShowMainWindow => {
                     st.main_window_should_be_visible = true;
+                    st.ui_visible.store(true, Ordering::SeqCst);
                     st.qr_hub_open = true;
                     st.qr_hub_grace_until = Some(Instant::now() + Duration::from_millis(500));
                     let app = st.resolve_app_hwnd();
@@ -637,11 +666,16 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             }
         }
 
-        // 1c. Periodic quiet background update check (runs even while hidden in system tray).
+        // 1c. Periodic quiet background update check (runs directly on the updater thread
+        //     even while the main eframe window is hidden in the system tray).
         if st.last_auto_update_check.elapsed() >= AUTO_UPDATE_CHECK_INTERVAL {
             st.last_auto_update_check = Instant::now();
             if !st.update_banner_visual.is_visible() {
-                st.emit(PostalMateEvent::BackgroundUpdateCheck);
+                if let Some(updater) = &st.updater {
+                    updater.check_background();
+                } else {
+                    st.emit(PostalMateEvent::BackgroundUpdateCheck);
+                }
             }
         }
 
@@ -661,25 +695,25 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                 }
                 TrayAction::ToggleEnabled => {
                     st.config.enabled = !st.config.enabled;
-                    st.emit(PostalMateEvent::ConfigUpdated(st.config.clone()));
+                    st.persist_and_emit_config();
                 }
                 TrayAction::ToggleHud => {
                     st.config.show_dropoff_hud = !st.config.show_dropoff_hud;
-                    st.emit(PostalMateEvent::ConfigUpdated(st.config.clone()));
+                    st.persist_and_emit_config();
                 }
                 TrayAction::ToggleDropOffQrAlias => {
                     st.config.show_dropoff_qr_alias_button =
                         !st.config.show_dropoff_qr_alias_button;
-                    st.emit(PostalMateEvent::ConfigUpdated(st.config.clone()));
+                    st.persist_and_emit_config();
                 }
                 TrayAction::ToggleSkipEmail => {
                     st.config.auto_skip_email_receipt = !st.config.auto_skip_email_receipt;
-                    st.emit(PostalMateEvent::ConfigUpdated(st.config.clone()));
+                    st.persist_and_emit_config();
                 }
                 TrayAction::TogglePmToolsCheckAll => {
                     st.config.show_pmtools_check_all_button =
                         !st.config.show_pmtools_check_all_button;
-                    st.emit(PostalMateEvent::ConfigUpdated(st.config.clone()));
+                    st.persist_and_emit_config();
                 }
                 TrayAction::ResetOverlayPositions => {
                     st.config.hud_offset_x = 0;
@@ -688,7 +722,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                     st.config.qr_alias_offset_y = 0;
                     st.config.pmtools_check_all_offset_x = 0;
                     st.config.pmtools_check_all_offset_y = 0;
-                    st.emit(PostalMateEvent::ConfigUpdated(st.config.clone()));
+                    st.persist_and_emit_config();
                 }
                 TrayAction::OpenLog => {
                     if let Some(path) = log_path() {
@@ -702,6 +736,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                     }
                 }
                 TrayAction::Exit => {
+                    st.allow_exit.store(true, Ordering::SeqCst);
                     st.emit(PostalMateEvent::ExitRequested);
                     let app = st.resolve_app_hwnd();
                     st.teardown_overlays_and_tray();
@@ -840,7 +875,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
         if drag_delta.0 != 0 || drag_delta.1 != 0 {
             st.config.hud_offset_x += drag_delta.0;
             st.config.hud_offset_y += drag_delta.1;
-            st.emit(PostalMateEvent::ConfigUpdated(st.config.clone()));
+            st.persist_and_emit_config();
         }
 
         for action in hud_actions {
@@ -889,7 +924,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                     } else {
                         "Auto-skip Receipt Options: OFF"
                     });
-                    st.emit(PostalMateEvent::ConfigUpdated(st.config.clone()));
+                    st.persist_and_emit_config();
                 }
             }
         }
@@ -903,7 +938,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
         if qr_alias_drag.0 != 0 || qr_alias_drag.1 != 0 {
             st.config.qr_alias_offset_x += qr_alias_drag.0;
             st.config.qr_alias_offset_y += qr_alias_drag.1;
-            st.emit(PostalMateEvent::ConfigUpdated(st.config.clone()));
+            st.persist_and_emit_config();
         }
         if qr_alias_clicked {
             st.summon_main_window(
@@ -921,7 +956,8 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             st.summon_main_window(PostalMateEvent::OpenPostalMateSettings, None);
         }
 
-        // 6b. Process green "Update Available" banner click inside PostalMate
+        // 6b. Process green "Update Available" banner click inside PostalMate directly on
+        //     the background updater thread so updates never wait on a hidden eframe window.
         if st
             .update_banner
             .as_ref()
@@ -930,8 +966,18 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
         {
             if let Some(version) = st.update_banner_visual.version().map(str::to_string) {
                 log_pm(&format!("update_banner: clicked to install v{version}"));
-                st.update_banner_visual = UpdateBannerVisual::Downloading { version, pct: None };
-                st.emit(PostalMateEvent::InstallUpdateFromBanner);
+                if let Some(updater) = &st.updater {
+                    if updater.start_install().is_some() {
+                        st.update_banner_visual =
+                            UpdateBannerVisual::Downloading { version, pct: None };
+                    } else {
+                        log_pm("update_banner: install request ignored (no queued update or already installing)");
+                    }
+                } else {
+                    st.update_banner_visual =
+                        UpdateBannerVisual::Downloading { version, pct: None };
+                    st.emit(PostalMateEvent::InstallUpdateFromBanner);
+                }
             }
         }
 
@@ -944,7 +990,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
         if pmtools_drag.0 != 0 || pmtools_drag.1 != 0 {
             st.config.pmtools_check_all_offset_x += pmtools_drag.0;
             st.config.pmtools_check_all_offset_y += pmtools_drag.1;
-            st.emit(PostalMateEvent::ConfigUpdated(st.config.clone()));
+            st.persist_and_emit_config();
         }
         if pmtools_clicked
             && pmtools.grid != 0

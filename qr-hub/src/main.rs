@@ -138,6 +138,9 @@ fn main() -> eframe::Result<()> {
         None => return Ok(()),
     };
 
+    #[cfg(windows)]
+    installer::cleanup_old_binaries_for_current_exe();
+
     // Always launch quietly into the Windows system tray (never popping open QR Hub on startup)
     // unless explicitly launched with `--show`.
     let start_hidden_in_tray = cfg!(windows) && !flags.show;

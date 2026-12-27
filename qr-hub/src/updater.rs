@@ -3,11 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use crate::config::{config_dir, UpdateChannel, DEFAULT_GITHUB_REPO};
+use crate::postalmate::UpdateBannerVisual;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -394,6 +395,467 @@ pub enum UpdateEvent {
     InstallFailed(String),
 }
 
+/// Lifecycle state of the auto-updater shared across the UI and background overlays.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying,
+    ReadyToRestart,
+    /// The last update check failed.
+    Error(String),
+    /// The last install attempt failed (offers Retry).
+    InstallFailed(String),
+}
+
+/// Point-in-time snapshot of [`UpdateController`] state for UI rendering.
+#[derive(Debug, Clone)]
+pub struct UpdateSnapshot {
+    pub phase: UpdatePhase,
+    pub available_update: Option<AvailableUpdate>,
+    pub installing_update: bool,
+    pub available_generation: u64,
+    pub failed_generation: u64,
+    pub changelog_generation: u64,
+    pub latest_changelogs: Option<Vec<VersionChangelog>>,
+}
+
+/// Side-effect callbacks invoked directly on the background updater thread so updates
+/// progress, report errors, and restart even when the main GUI window is hidden in the tray.
+#[derive(Default)]
+pub struct UpdateHooks {
+    pub on_banner: Option<Arc<dyn Fn(UpdateBannerVisual) + Send + Sync>>,
+    pub on_notify_available: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_ready_to_restart: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_ui_changed: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+struct UpdateSharedState {
+    repo: String,
+    channel: UpdateChannel,
+    auto_check_updates: bool,
+    phase: UpdatePhase,
+    available_update: Option<AvailableUpdate>,
+    installing_update: bool,
+    last_banner_pct: Option<Option<u8>>,
+    available_generation: u64,
+    failed_generation: u64,
+    changelog_generation: u64,
+    latest_changelogs: Option<Vec<VersionChangelog>>,
+}
+
+struct UpdateControllerInner {
+    tx: Mutex<Sender<UpdateCommand>>,
+    state: Mutex<UpdateSharedState>,
+    hooks: UpdateHooks,
+}
+
+impl UpdateControllerInner {
+    fn emit_banner(&self, visual: UpdateBannerVisual) {
+        if let Some(cb) = &self.hooks.on_banner {
+            cb(visual);
+        }
+    }
+
+    fn notify_available(&self, version: String) {
+        if let Some(cb) = &self.hooks.on_notify_available {
+            cb(version);
+        }
+    }
+
+    fn notify_ready_to_restart(&self) {
+        if let Some(cb) = &self.hooks.on_ready_to_restart {
+            cb();
+        }
+    }
+
+    fn notify_ui(&self) {
+        if let Some(cb) = &self.hooks.on_ui_changed {
+            cb();
+        }
+    }
+
+    fn apply_event(&self, event: UpdateEvent) {
+        let mut banner: Option<UpdateBannerVisual> = None;
+        let mut notify_ver: Option<String> = None;
+        let mut ready_to_restart = false;
+
+        match event {
+            UpdateEvent::Checking => {
+                if let Ok(mut st) = self.state.lock() {
+                    if !st.installing_update {
+                        st.phase = UpdatePhase::Checking;
+                    }
+                }
+            }
+            UpdateEvent::UpToDate { .. } => {
+                if let Ok(mut st) = self.state.lock() {
+                    if st.installing_update {
+                        return;
+                    }
+                    st.phase = UpdatePhase::UpToDate;
+                    st.available_update = None;
+                    st.last_banner_pct = None;
+                }
+                banner = Some(UpdateBannerVisual::Hidden);
+            }
+            UpdateEvent::Available(update) => {
+                let version = update.version.clone();
+                if let Ok(mut st) = self.state.lock() {
+                    if st.installing_update {
+                        return;
+                    }
+                    st.phase = UpdatePhase::Available;
+                    st.available_update = Some(update);
+                    st.available_generation = st.available_generation.wrapping_add(1);
+                    st.last_banner_pct = None;
+                }
+                banner = Some(UpdateBannerVisual::Available {
+                    version: version.clone(),
+                });
+                notify_ver = Some(version);
+            }
+            UpdateEvent::DownloadProgress { downloaded, total } => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.installing_update = true;
+                    st.phase = UpdatePhase::Downloading { downloaded, total };
+                    let pct = total
+                        .filter(|&t| t > 0)
+                        .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+                    if let Some(version) = st.available_update.as_ref().map(|u| u.version.clone()) {
+                        if st.last_banner_pct != Some(pct) {
+                            st.last_banner_pct = Some(pct);
+                            banner = Some(UpdateBannerVisual::Downloading { version, pct });
+                        }
+                    }
+                }
+            }
+            UpdateEvent::Verifying => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.phase = UpdatePhase::Verifying;
+                    if let Some(version) = st.available_update.as_ref().map(|u| u.version.clone()) {
+                        banner = Some(UpdateBannerVisual::Verifying { version });
+                    }
+                }
+            }
+            UpdateEvent::ReadyToRestart => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.phase = UpdatePhase::ReadyToRestart;
+                    if let Some(version) = st.available_update.as_ref().map(|u| u.version.clone()) {
+                        banner = Some(UpdateBannerVisual::Restarting { version });
+                    }
+                }
+                ready_to_restart = true;
+            }
+            UpdateEvent::ChangelogsLoaded(entries) => {
+                if entries.is_empty() {
+                    return;
+                }
+                if let Some(current_entry) = entries
+                    .iter()
+                    .find(|entry| entry.version == CURRENT_VERSION)
+                {
+                    let _ = save_cached_changelog(&current_entry.version, &current_entry.notes);
+                }
+                if let Ok(mut st) = self.state.lock() {
+                    st.latest_changelogs = Some(entries);
+                    st.changelog_generation = st.changelog_generation.wrapping_add(1);
+                }
+            }
+            UpdateEvent::Error { message, silent } => {
+                if let Ok(mut st) = self.state.lock() {
+                    if st.installing_update {
+                        return;
+                    }
+                    st.phase = if silent {
+                        UpdatePhase::Idle
+                    } else {
+                        UpdatePhase::Error(message)
+                    };
+                }
+            }
+            UpdateEvent::InstallFailed(message) => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.installing_update = false;
+                    st.last_banner_pct = None;
+                    st.phase = UpdatePhase::InstallFailed(message);
+                    st.failed_generation = st.failed_generation.wrapping_add(1);
+                    if let Some(version) = st.available_update.as_ref().map(|u| u.version.clone()) {
+                        banner = Some(UpdateBannerVisual::Failed { version });
+                    }
+                }
+            }
+        }
+
+        if let Some(vis) = banner {
+            self.emit_banner(vis);
+        }
+        if let Some(ver) = notify_ver {
+            self.notify_available(ver);
+        }
+        self.notify_ui();
+        if ready_to_restart {
+            self.notify_ready_to_restart();
+        }
+    }
+}
+
+/// Thread-safe, cloneable handle to the background auto-updater.
+///
+/// Processes every [`UpdateEvent`] directly on the `update-worker` thread so background
+/// update checks, green PostalMate banner clicks, download progress, error recovery, and
+/// restart teardown all execute reliably even when the main eframe window is hidden in the
+/// Windows system tray (where Win32 does not deliver `WM_PAINT`).
+#[derive(Clone)]
+pub struct UpdateController {
+    inner: Arc<UpdateControllerInner>,
+}
+
+impl UpdateController {
+    /// Spawns the headless auto-updater worker thread wired directly to `hooks`.
+    pub fn spawn(
+        repo: String,
+        channel: UpdateChannel,
+        auto_check_updates: bool,
+        hooks: UpdateHooks,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<UpdateCommand>();
+        let inner = Arc::new(UpdateControllerInner {
+            tx: Mutex::new(cmd_tx),
+            state: Mutex::new(UpdateSharedState {
+                repo,
+                channel,
+                auto_check_updates,
+                phase: UpdatePhase::Idle,
+                available_update: None,
+                installing_update: false,
+                last_banner_pct: None,
+                available_generation: 0,
+                failed_generation: 0,
+                changelog_generation: 0,
+                latest_changelogs: None,
+            }),
+            hooks,
+        });
+
+        let worker_inner = Arc::clone(&inner);
+        thread::Builder::new()
+            .name("update-worker".to_string())
+            .spawn(move || {
+                let emit = |event: UpdateEvent| -> bool {
+                    worker_inner.apply_event(event);
+                    true
+                };
+                run_command_loop(cmd_rx, &emit);
+            })
+            .expect("failed to spawn update-worker thread");
+
+        Self { inner }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(
+        repo: String,
+        channel: UpdateChannel,
+        auto_check_updates: bool,
+        hooks: UpdateHooks,
+    ) -> (Self, Receiver<UpdateCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<UpdateCommand>();
+        let inner = Arc::new(UpdateControllerInner {
+            tx: Mutex::new(cmd_tx),
+            state: Mutex::new(UpdateSharedState {
+                repo,
+                channel,
+                auto_check_updates,
+                phase: UpdatePhase::Idle,
+                available_update: None,
+                installing_update: false,
+                last_banner_pct: None,
+                available_generation: 0,
+                failed_generation: 0,
+                changelog_generation: 0,
+                latest_changelogs: None,
+            }),
+            hooks,
+        });
+        (Self { inner }, cmd_rx)
+    }
+
+    /// Updates repository / channel / auto-check settings used by subsequent checks.
+    pub fn update_settings(&self, repo: String, channel: UpdateChannel, auto_check_updates: bool) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.repo = repo;
+            st.channel = channel;
+            st.auto_check_updates = auto_check_updates;
+        }
+    }
+
+    /// Triggers an interactive (non-silent) GitHub Releases check.
+    pub fn check_manual(&self) {
+        let cmd = {
+            let Ok(mut st) = self.inner.state.lock() else {
+                return;
+            };
+            if st.installing_update {
+                return;
+            }
+            st.phase = UpdatePhase::Checking;
+            UpdateCommand::Check {
+                repo: st.repo.trim().to_string(),
+                channel: st.channel,
+                silent: false,
+                initial_delay: None,
+            }
+        };
+        self.inner.notify_ui();
+        if let Ok(tx) = self.inner.tx.lock() {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    /// Triggers a quiet background update check when `auto_check_updates` is enabled and no
+    /// check/install is already in flight or update already queued.
+    pub fn check_silent(&self, initial_delay: Option<Duration>) {
+        let cmd = {
+            let Ok(st) = self.inner.state.lock() else {
+                return;
+            };
+            if !st.auto_check_updates
+                || st.installing_update
+                || st.available_update.is_some()
+                || st.phase == UpdatePhase::Checking
+            {
+                return;
+            }
+            UpdateCommand::Check {
+                repo: st.repo.trim().to_string(),
+                channel: st.channel,
+                silent: true,
+                initial_delay,
+            }
+        };
+        if let Ok(tx) = self.inner.tx.lock() {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    /// Triggers a periodic background check (e.g. from the always-running Win32 timer).
+    pub fn check_background(&self) {
+        self.check_silent(None);
+    }
+
+    /// Starts downloading, verifying, replacing, and relaunching the currently available
+    /// update. Returns `Some(version)` when an install was newly queued, or `None` if an
+    /// install is already running or no update is available.
+    pub fn start_install(&self) -> Option<String> {
+        let (update, version) = {
+            let mut st = self.inner.state.lock().ok()?;
+            if st.installing_update {
+                return None;
+            }
+            let update = st.available_update.clone()?;
+            let version = update.version.clone();
+            st.installing_update = true;
+            st.last_banner_pct = Some(None);
+            st.phase = UpdatePhase::Downloading {
+                downloaded: 0,
+                total: None,
+            };
+            (update, version)
+        };
+        self.inner.emit_banner(UpdateBannerVisual::Downloading {
+            version: version.clone(),
+            pct: None,
+        });
+        self.inner.notify_ui();
+        if let Ok(tx) = self.inner.tx.lock() {
+            let _ = tx.send(UpdateCommand::Install(update));
+        }
+        Some(version)
+    }
+
+    /// Fetches live release notes for all unread releases between `since_version` and `current_version`.
+    pub fn fetch_changelog(&self, since_version: Option<String>, current_version: String) {
+        let repo = self
+            .inner
+            .state
+            .lock()
+            .map(|st| st.repo.trim().to_string())
+            .unwrap_or_default();
+        if let Ok(tx) = self.inner.tx.lock() {
+            let _ = tx.send(UpdateCommand::FetchChangelog {
+                repo,
+                since_version,
+                current_version,
+            });
+        }
+    }
+
+    /// Returns a point-in-time snapshot of the updater state for UI rendering.
+    pub fn snapshot(&self) -> UpdateSnapshot {
+        match self.inner.state.lock() {
+            Ok(st) => UpdateSnapshot {
+                phase: st.phase.clone(),
+                available_update: st.available_update.clone(),
+                installing_update: st.installing_update,
+                available_generation: st.available_generation,
+                failed_generation: st.failed_generation,
+                changelog_generation: st.changelog_generation,
+                latest_changelogs: st.latest_changelogs.clone(),
+            },
+            Err(_) => UpdateSnapshot {
+                phase: UpdatePhase::Idle,
+                available_update: None,
+                installing_update: false,
+                available_generation: 0,
+                failed_generation: 0,
+                changelog_generation: 0,
+                latest_changelogs: None,
+            },
+        }
+    }
+}
+
+fn run_command_loop(cmd_rx: Receiver<UpdateCommand>, emit: &dyn Fn(UpdateEvent) -> bool) {
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            UpdateCommand::Check {
+                repo,
+                channel,
+                silent,
+                initial_delay,
+            } => {
+                if let Some(delay) = initial_delay {
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
+                }
+                if !emit(UpdateEvent::Checking) {
+                    break;
+                }
+                run_check(&repo, channel, silent, emit);
+            }
+            UpdateCommand::Install(update) => {
+                run_install(&update, emit);
+            }
+            UpdateCommand::FetchChangelog {
+                repo,
+                since_version,
+                current_version,
+            } => {
+                run_fetch_changelog(&repo, since_version.as_deref(), &current_version, emit);
+            }
+        }
+    }
+}
+
 /// Background worker thread for checking, downloading, verifying, and applying updates.
 pub struct UpdateWorker {
     tx: Sender<UpdateCommand>,
@@ -418,42 +880,7 @@ impl UpdateWorker {
                     }
                     ok
                 };
-
-                while let Ok(cmd) = cmd_rx.recv() {
-                    match cmd {
-                        UpdateCommand::Check {
-                            repo,
-                            channel,
-                            silent,
-                            initial_delay,
-                        } => {
-                            if let Some(delay) = initial_delay {
-                                if !delay.is_zero() {
-                                    thread::sleep(delay);
-                                }
-                            }
-                            if !emit(UpdateEvent::Checking) {
-                                break;
-                            }
-                            run_check(&repo, channel, silent, &emit);
-                        }
-                        UpdateCommand::Install(update) => {
-                            run_install(&update, &emit);
-                        }
-                        UpdateCommand::FetchChangelog {
-                            repo,
-                            since_version,
-                            current_version,
-                        } => {
-                            run_fetch_changelog(
-                                &repo,
-                                since_version.as_deref(),
-                                &current_version,
-                                &emit,
-                            );
-                        }
-                    }
-                }
+                run_command_loop(cmd_rx, &emit);
             })
             .expect("failed to spawn update-worker thread");
 
@@ -505,6 +932,89 @@ impl UpdateWorker {
 }
 
 #[cfg(feature = "online-updater")]
+fn log_updater(msg: &str) {
+    if let Some(dir) = config_dir() {
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("postalpro.log"))
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "updater: {msg}");
+        }
+    }
+}
+
+/// Atomically replaces `exe_path` with `verified_new` on Windows without spawning helper
+/// executables out of `%TEMP%`: stages the new file in the same directory, renames the
+/// running executable aside to `<name>.old.<pid>` (cleaned up on next launch), and moves
+/// the staged binary into place with full rollback if the final rename fails.
+#[cfg(any(test, all(windows, feature = "online-updater")))]
+pub(crate) fn replace_executable_in_place(
+    exe_path: &Path,
+    verified_new: &Path,
+) -> Result<(), String> {
+    let parent = exe_path.parent().ok_or_else(|| {
+        format!(
+            "Executable path has no parent directory: {}",
+            exe_path.display()
+        )
+    })?;
+    let file_name = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("PostalPro.exe");
+    let pid = std::process::id();
+    let staged_new = parent.join(format!("{file_name}.new.{pid}"));
+    let backup_old = parent.join(format!("{file_name}.old.{pid}"));
+
+    let _ = fs::remove_file(&staged_new);
+    let _ = fs::remove_file(&backup_old);
+
+    fs::copy(verified_new, &staged_new).map_err(|e| {
+        format!(
+            "Failed staging updated executable at {}: {e}",
+            staged_new.display()
+        )
+    })?;
+
+    let mut rename_err = None;
+    for attempt in 0..6 {
+        match fs::rename(exe_path, &backup_old) {
+            Ok(()) => {
+                rename_err = None;
+                break;
+            }
+            Err(e) => {
+                rename_err = Some(e);
+                if attempt < 5 {
+                    thread::sleep(Duration::from_millis(120));
+                }
+            }
+        }
+    }
+    if let Some(e) = rename_err {
+        let _ = fs::remove_file(&staged_new);
+        return Err(format!(
+            "Failed moving running executable aside ({}): {e}",
+            exe_path.display()
+        ));
+    }
+
+    if let Err(e) = fs::rename(&staged_new, exe_path) {
+        let _ = fs::rename(&backup_old, exe_path);
+        let _ = fs::remove_file(&staged_new);
+        return Err(format!(
+            "Failed placing updated executable at {}: {e}",
+            exe_path.display()
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "online-updater")]
 mod online {
     use std::fs::{self, File};
     use std::io::{Read, Write};
@@ -553,6 +1063,7 @@ mod online {
 
     fn http_client(timeout: Duration) -> reqwest::Result<reqwest::blocking::Client> {
         reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
             .timeout(timeout)
             .https_only(true)
             .user_agent(format!("PostalPro/{CURRENT_VERSION}"))
@@ -565,17 +1076,32 @@ mod online {
         silent: bool,
         emit: &dyn Fn(UpdateEvent) -> bool,
     ) {
+        log_updater(&format!(
+            "checking {repo} (channel={channel:?}, silent={silent}, current=v{CURRENT_VERSION})"
+        ));
         let event = match check_latest_release(repo, channel) {
-            Ok(Some(update)) => UpdateEvent::Available(update),
-            Ok(None) => UpdateEvent::UpToDate { silent },
-            Err(message) => UpdateEvent::Error { message, silent },
+            Ok(Some(update)) => {
+                log_updater(&format!(
+                    "update available: v{} ({})",
+                    update.version, update.asset_name
+                ));
+                UpdateEvent::Available(update)
+            }
+            Ok(None) => {
+                log_updater(&format!("up to date (current=v{CURRENT_VERSION})"));
+                UpdateEvent::UpToDate { silent }
+            }
+            Err(message) => {
+                log_updater(&format!("check failed: {message}"));
+                UpdateEvent::Error { message, silent }
+            }
         };
         let _ = emit(event);
     }
 
     /// Fetches and decodes a GitHub API JSON response.
     fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
-        let resp = http_client(Duration::from_secs(5))
+        let resp = http_client(Duration::from_secs(15))
             .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?
             .get(url)
             .send()
@@ -647,7 +1173,12 @@ mod online {
     }
 
     pub(super) fn run_install(update: &AvailableUpdate, emit: &dyn Fn(UpdateEvent) -> bool) {
+        log_updater(&format!(
+            "starting install of v{} ({})",
+            update.version, update.asset_name
+        ));
         if let Err(message) = install_update(update, emit) {
+            log_updater(&format!("install failed: {message}"));
             let _ = emit(UpdateEvent::InstallFailed(message));
         }
     }
@@ -657,13 +1188,14 @@ mod online {
         update: &AvailableUpdate,
         emit: &dyn Fn(UpdateEvent) -> bool,
     ) -> Result<(), String> {
-        let client = http_client(Duration::from_secs(120))
+        let client = http_client(Duration::from_secs(180))
             .map_err(|e| format!("Failed to initialize download client: {e}"))?;
 
         // 1. Look up the expected SHA-256 for this architecture.
+        log_updater(&format!("fetching checksums from {}", update.checksums_url));
         let checksums_text = client
             .get(&update.checksums_url)
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
             .send()
             .and_then(|r| r.error_for_status())
             .and_then(|r| r.text())
@@ -682,6 +1214,7 @@ mod online {
             std::process::id(),
             update.version.replace(['/', '\\', ' '], "_")
         )));
+        log_updater(&format!("downloading {}", update.asset_url));
         let actual_hash = download_hashed(&client, &update.asset_url, &temp.0, emit)?;
 
         // 3. Verify before touching the running binary.
@@ -691,6 +1224,7 @@ mod online {
                 "Update aborted: SHA-256 verification failed (expected {expected_hash}, got {actual_hash})."
             ));
         }
+        log_updater("SHA-256 verified OK");
 
         // 4. Cache release notes, swap the executable, and relaunch.
         if let Some(notes) = update.release_notes.as_deref() {
@@ -698,10 +1232,11 @@ mod online {
         }
         let exe_path = std::env::current_exe()
             .map_err(|e| format!("Could not locate the running executable: {e}"))?;
+        log_updater(&format!("replacing executable at {}", exe_path.display()));
+        #[cfg(windows)]
+        replace_executable_in_place(&exe_path, &temp.0)?;
+        #[cfg(not(windows))]
         if let Err(e) = self_replace::self_replace(&temp.0) {
-            // self_replace moves the old exe aside before copying the new one in. If that
-            // copy failed, nothing is left at `exe_path` and the old binary is deleted on
-            // exit, so restore from the verified download while we still have it.
             if !exe_path.exists() && fs::copy(&temp.0, &exe_path).is_err() {
                 return Err(format!(
                     "Update failed and Postal Pro could not be restored ({e}). Please reinstall it from GitHub Releases."
@@ -710,6 +1245,7 @@ mod online {
             return Err(format!("Failed to replace running executable: {e}"));
         }
         drop(temp);
+        log_updater("executable replaced cleanly");
 
         let mut relaunch_args: Vec<&str> = vec!["--just-updated"];
         if std::env::args()
@@ -722,6 +1258,7 @@ mod online {
                 "Update installed. Please close and reopen Postal Pro (automatic restart failed: {e})."
             )
         })?;
+        log_updater("relaunch scheduled; emitting ReadyToRestart");
         let _ = emit(UpdateEvent::ReadyToRestart);
         Ok(())
     }
@@ -739,6 +1276,13 @@ mod online {
             .and_then(|r| r.error_for_status())
             .map_err(|e| format!("Failed to download update binary: {e}"))?;
         let total = resp.content_length();
+        log_updater(&format!(
+            "download stream opened (content_length={total:?})"
+        ));
+        let _ = emit(UpdateEvent::DownloadProgress {
+            downloaded: 0,
+            total,
+        });
         let mut file = File::create(dest)
             .map_err(|e| format!("Failed to create temporary update file: {e}"))?;
 
@@ -768,6 +1312,7 @@ mod online {
         }
         file.flush()
             .map_err(|e| format!("Failed to flush downloaded update: {e}"))?;
+        log_updater(&format!("download complete ({downloaded} bytes)"));
         Ok(bytes_to_hex(&hasher.finalize()))
     }
 
@@ -882,20 +1427,38 @@ fn relaunch_after_update(exe_path: &Path, args: &[&str]) -> Result<(), String> {
     // Primary path (when currently elevated): spawn a hidden Medium-IL PowerShell helper
     // using `explorer.exe`'s non-elevated shell token so `Start-Process -Verb RunAs`
     // genuinely triggers Windows' UAC Administrator consent prompt after our process exits.
-    if spawn_unelevated_runas_relaunch(exe_path, args).is_ok() {
-        return Ok(());
+    match spawn_unelevated_runas_relaunch(exe_path, args) {
+        Ok(()) => {
+            log_updater("relaunch via unelevated RunAs helper succeeded");
+            return Ok(());
+        }
+        Err(e) => {
+            log_updater(&format!(
+                "unelevated RunAs helper unavailable ({e}); trying ShellExecuteW(runas)"
+            ));
+        }
     }
 
     // Fallback 1 (e.g. non-elevated dev run or no Explorer shell): ShellExecuteW("runas").
-    if spawn_shell_execute_runas(exe_path, args).is_ok() {
-        return Ok(());
+    match spawn_shell_execute_runas(exe_path, args) {
+        Ok(()) => {
+            log_updater("relaunch via ShellExecuteW(runas) succeeded");
+            return Ok(());
+        }
+        Err(e) => {
+            log_updater(&format!(
+                "ShellExecuteW(runas) failed ({e}); trying direct spawn"
+            ));
+        }
     }
 
     // Fallback 2: direct spawn.
     std::process::Command::new(exe_path)
         .args(args)
         .spawn()
-        .map(|_| ())
+        .map(|_| {
+            log_updater("relaunch via direct Command::spawn succeeded");
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -1323,5 +1886,149 @@ mod tests {
             &["--just-updated", "--portable"],
         );
         assert!(multi.contains("-ArgumentList @('--just-updated','--portable') -Verb RunAs"));
+    }
+
+    #[test]
+    fn headless_update_controller_drives_banner_retry_and_restart_without_ui_loop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let banners = Arc::new(Mutex::new(Vec::<UpdateBannerVisual>::new()));
+        let notified = Arc::new(Mutex::new(Vec::<String>::new()));
+        let restarted = Arc::new(AtomicBool::new(false));
+
+        let b_clone = Arc::clone(&banners);
+        let n_clone = Arc::clone(&notified);
+        let r_clone = Arc::clone(&restarted);
+
+        let (ctrl, cmd_rx) = UpdateController::new_for_test(
+            "KingDomino/PostalPro".to_string(),
+            UpdateChannel::Stable,
+            true,
+            UpdateHooks {
+                on_banner: Some(Arc::new(move |vis| {
+                    b_clone.lock().unwrap().push(vis);
+                })),
+                on_notify_available: Some(Arc::new(move |ver| {
+                    n_clone.lock().unwrap().push(ver);
+                })),
+                on_ready_to_restart: Some(Arc::new(move || {
+                    r_clone.store(true, Ordering::SeqCst);
+                })),
+                on_ui_changed: None,
+            },
+        );
+
+        let update = AvailableUpdate {
+            version: "0.1.3".to_string(),
+            asset_name: ASSET_X64.to_string(),
+            asset_url: "https://example.invalid/PostalPro.exe".to_string(),
+            checksums_url: "https://example.invalid/checksums.txt".to_string(),
+            release_notes: Some("Fixed updater".to_string()),
+        };
+
+        // 1. Update becomes available headlessly -> green banner + tray notification fire immediately.
+        ctrl.inner
+            .apply_event(UpdateEvent::Available(update.clone()));
+        assert_eq!(ctrl.snapshot().phase, UpdatePhase::Available);
+        assert_eq!(notified.lock().unwrap().as_slice(), &["0.1.3"]);
+        assert_eq!(
+            banners.lock().unwrap().last(),
+            Some(&UpdateBannerVisual::Available {
+                version: "0.1.3".to_string()
+            })
+        );
+
+        // 2. Clicking green banner queues UpdateCommand::Install directly; duplicate clicks ignored.
+        assert_eq!(ctrl.start_install().as_deref(), Some("0.1.3"));
+        assert_eq!(ctrl.start_install(), None);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(UpdateCommand::Install(u)) if u.version == "0.1.3"
+        ));
+
+        // 3. A racing background check must NOT overwrite install state.
+        ctrl.inner
+            .apply_event(UpdateEvent::UpToDate { silent: true });
+        assert!(ctrl.snapshot().installing_update);
+        assert!(matches!(
+            ctrl.snapshot().phase,
+            UpdatePhase::Downloading { .. }
+        ));
+
+        // 4. Download progress deduplicates identical percentages on the banner.
+        ctrl.inner.apply_event(UpdateEvent::DownloadProgress {
+            downloaded: 50,
+            total: Some(100),
+        });
+        ctrl.inner.apply_event(UpdateEvent::DownloadProgress {
+            downloaded: 50,
+            total: Some(100),
+        });
+        let pct_50_count = banners
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| matches!(v, UpdateBannerVisual::Downloading { pct: Some(50), .. }))
+            .count();
+        assert_eq!(pct_50_count, 1);
+
+        // 5. Failure flips banner to Failed and allows immediate retry.
+        ctrl.inner
+            .apply_event(UpdateEvent::InstallFailed("network drop".to_string()));
+        assert!(!ctrl.snapshot().installing_update);
+        assert_eq!(
+            ctrl.snapshot().phase,
+            UpdatePhase::InstallFailed("network drop".to_string())
+        );
+        assert_eq!(
+            banners.lock().unwrap().last(),
+            Some(&UpdateBannerVisual::Failed {
+                version: "0.1.3".to_string()
+            })
+        );
+
+        assert_eq!(ctrl.start_install().as_deref(), Some("0.1.3"));
+        assert!(matches!(cmd_rx.try_recv(), Ok(UpdateCommand::Install(_))));
+
+        // 6. Verify + ReadyToRestart fire restart hook directly off the UI thread.
+        ctrl.inner.apply_event(UpdateEvent::Verifying);
+        assert_eq!(
+            banners.lock().unwrap().last(),
+            Some(&UpdateBannerVisual::Verifying {
+                version: "0.1.3".to_string()
+            })
+        );
+        ctrl.inner.apply_event(UpdateEvent::ReadyToRestart);
+        assert_eq!(ctrl.snapshot().phase, UpdatePhase::ReadyToRestart);
+        assert!(restarted.load(Ordering::SeqCst));
+        assert_eq!(
+            banners.lock().unwrap().last(),
+            Some(&UpdateBannerVisual::Restarting {
+                version: "0.1.3".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn replace_executable_in_place_swaps_atomically_and_keeps_backup() {
+        let dir =
+            std::env::temp_dir().join(format!("postalpro_replace_exe_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("PostalPro.exe");
+        let verified_new = dir.join("downloaded.exe");
+        fs::write(&target, b"old-v0.1.1-binary").unwrap();
+        fs::write(&verified_new, b"new-v0.1.3-binary").unwrap();
+
+        replace_executable_in_place(&target, &verified_new).expect("replace should succeed");
+
+        assert_eq!(fs::read(&target).unwrap(), b"new-v0.1.3-binary");
+        let backup = dir.join(format!("PostalPro.exe.old.{}", std::process::id()));
+        assert_eq!(fs::read(&backup).unwrap(), b"old-v0.1.1-binary");
+        let staged = dir.join(format!("PostalPro.exe.new.{}", std::process::id()));
+        assert!(!staged.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

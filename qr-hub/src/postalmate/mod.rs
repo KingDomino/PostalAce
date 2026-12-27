@@ -24,10 +24,13 @@ mod update_banner;
 #[cfg(windows)]
 mod worker;
 
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
 use crate::config::PostalMateConfig;
 use crate::domain::parser::{classify_scan, ScanRoute};
+use crate::updater::UpdateController;
 
 /// Visual state for the green in-PostalMate "Update Available" banner.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -188,24 +191,35 @@ pub fn should_set_ups_carrier(tracking: &str) -> bool {
     !trimmed.is_empty() && !trimmed.to_ascii_uppercase().starts_with("1Z")
 }
 
+/// Shared runtime coordination handles passed into the always-running PostalMate worker thread.
+pub struct PostalMateRuntime {
+    pub start_hidden_in_tray: bool,
+    pub ui_visible: Arc<AtomicBool>,
+    pub allow_exit: Arc<AtomicBool>,
+    pub shutdown_done: Arc<AtomicBool>,
+    pub updater: Option<UpdateController>,
+    pub wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
 #[cfg(windows)]
 pub struct PostalMateHandle {
-    tx: std::sync::mpsc::Sender<PostalMateCommand>,
-    rx: std::sync::mpsc::Receiver<PostalMateEvent>,
+    tx: Sender<PostalMateCommand>,
+    rx: Receiver<PostalMateEvent>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(windows)]
 impl PostalMateHandle {
-    pub fn spawn(
+    pub fn spawn_with_channel(
         initial_config: PostalMateConfig,
-        wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+        cmd_tx: Sender<PostalMateCommand>,
+        cmd_rx: Receiver<PostalMateCommand>,
+        runtime: PostalMateRuntime,
     ) -> Self {
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (evt_tx, evt_rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("postalmate-bridge".to_string())
-            .spawn(move || worker::run(initial_config, cmd_rx, evt_tx, wake_ui))
+            .spawn(move || worker::run(initial_config, cmd_rx, evt_tx, runtime))
             .ok();
         Self {
             tx: cmd_tx,
@@ -238,10 +252,15 @@ pub struct PostalMateHandle;
 
 #[cfg(not(windows))]
 impl PostalMateHandle {
-    pub fn spawn(
+    pub fn spawn_with_channel(
         _initial_config: PostalMateConfig,
-        _wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+        _cmd_tx: Sender<PostalMateCommand>,
+        _cmd_rx: Receiver<PostalMateCommand>,
+        runtime: PostalMateRuntime,
     ) -> Self {
+        runtime
+            .shutdown_done
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Self
     }
 

@@ -221,6 +221,48 @@ pub fn should_self_install_upgrade(flags: CliFlags) -> bool {
     !cfg!(debug_assertions) || flags.install
 }
 
+/// Removes leftover `.old*` / `.new*` update artifacts beside `exe_name` in `dir`.
+pub fn cleanup_staged_binaries(dir: &Path, exe_name: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let old_prefix = format!("{exe_name}.old");
+    let new_prefix = format!("{exe_name}.new");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(&old_prefix) || name_str.starts_with(&new_prefix) {
+            let path = entry.path();
+            for attempt in 0..4 {
+                if std::fs::remove_file(&path).is_ok() || !path.exists() {
+                    break;
+                }
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+            }
+        }
+    }
+}
+
+/// Removes leftover update staging/backup binaries beside the currently running executable
+/// (and inside `%LOCALAPPDATA%\PostalPro` if different). Safe to call right after the
+/// single-instance mutex has been acquired so the exiting previous version's `.old.<pid>`
+/// image mapping has already been released by Windows.
+pub fn cleanup_old_binaries_for_current_exe() {
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let (Some(dir), Some(name)) = (
+            cur_exe.parent(),
+            cur_exe.file_name().and_then(|n| n.to_str()),
+        ) {
+            cleanup_staged_binaries(dir, name);
+        }
+    }
+    if let Some(dir) = install_dir() {
+        cleanup_staged_binaries(&dir, INSTALLED_EXE_NAME);
+    }
+}
+
 /// Runs startup self-install, maintenance, or uninstall checks before opening the GUI window.
 pub fn handle_startup() -> StartupAction {
     let flags = parse_cli_flags(std::env::args().skip(1));
@@ -554,18 +596,7 @@ mod win32_impl {
     }
 
     fn cleanup_old_binaries(dir: &Path) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        let old_prefix = format!("{INSTALLED_EXE_NAME}.old");
-        let new_name = format!("{INSTALLED_EXE_NAME}.new");
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with(&old_prefix) || name_str == new_name {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
+        super::cleanup_staged_binaries(dir, INSTALLED_EXE_NAME);
     }
 
     fn start_menu_shortcut_path(filename: &str) -> Result<PathBuf, String> {
@@ -1142,5 +1173,43 @@ mod tests {
             }
         );
         assert_ne!(action, StartupAction::Exit);
+    }
+
+    #[test]
+    fn cleanup_staged_binaries_removes_old_and_new_artifacts_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "postalpro_cleanup_staged_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let keep_exe = dir.join("PostalPro.exe");
+        let keep_other = dir.join("notes.txt");
+        let rm_old = dir.join("PostalPro.exe.old");
+        let rm_old_pid = dir.join("PostalPro.exe.old.4242");
+        let rm_new = dir.join("PostalPro.exe.new");
+        let rm_new_pid = dir.join("PostalPro.exe.new.4242");
+        for p in [
+            &keep_exe,
+            &keep_other,
+            &rm_old,
+            &rm_old_pid,
+            &rm_new,
+            &rm_new_pid,
+        ] {
+            std::fs::write(p, b"data").unwrap();
+        }
+
+        cleanup_staged_binaries(&dir, "PostalPro.exe");
+
+        assert!(keep_exe.exists());
+        assert!(keep_other.exists());
+        assert!(!rm_old.exists());
+        assert!(!rm_old_pid.exists());
+        assert!(!rm_new.exists());
+        assert!(!rm_new_pid.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

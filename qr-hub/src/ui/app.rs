@@ -3,7 +3,8 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -20,8 +21,8 @@ use postal_annex_qr_scanner::domain::{
 };
 use postal_annex_qr_scanner::installer;
 use postal_annex_qr_scanner::postalmate::{
-    should_set_ups_carrier, PostalMateCommand, PostalMateEvent, PostalMateHandle, PostalMateStatus,
-    UpdateBannerVisual,
+    should_set_ups_carrier, PostalMateCommand, PostalMateEvent, PostalMateHandle,
+    PostalMateRuntime, PostalMateStatus,
 };
 use postal_annex_qr_scanner::printer::{PrintEvent, PrintWorker};
 use postal_annex_qr_scanner::qr::{
@@ -29,8 +30,9 @@ use postal_annex_qr_scanner::qr::{
     animation::{self, QrAnimation},
     QrMatrix, QUIET_ZONE_MODULES,
 };
+pub(super) use postal_annex_qr_scanner::updater::UpdatePhase;
 use postal_annex_qr_scanner::updater::{
-    self, AvailableUpdate, UpdateEvent, UpdateWorker, VersionChangelog, CURRENT_VERSION,
+    self, AvailableUpdate, UpdateController, UpdateHooks, VersionChangelog, CURRENT_VERSION,
 };
 
 use super::colors::*;
@@ -76,25 +78,6 @@ pub(super) enum TestPrintStatus {
     Sending,
     Sent,
     Failed(String),
-}
-
-/// UI-side view of the auto-updater lifecycle.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum UpdatePhase {
-    Idle,
-    Checking,
-    UpToDate,
-    Available,
-    Downloading {
-        downloaded: u64,
-        total: Option<u64>,
-    },
-    Verifying,
-    ReadyToRestart,
-    /// The last update check failed.
-    Error(String),
-    /// The last install attempt failed (offers Retry).
-    InstallFailed(String),
 }
 
 /// A dismissible, non-blocking red toast.
@@ -145,15 +128,16 @@ pub struct ScannerApp {
     state: ScannerStateMachine,
     scan_buffer: ScanBuffer,
     pub(super) print_worker: PrintWorker,
-    pub(super) update_worker: UpdateWorker,
+    pub(super) updater: UpdateController,
     pub(super) postalmate: PostalMateHandle,
     pub(super) postalmate_status: PostalMateStatus,
+    ui_visible: Arc<AtomicBool>,
+    allow_exit: Arc<AtomicBool>,
     last_pm_injection: Option<(String, bool)>,
     summoned_from_postalmate: bool,
     from_postalmate_stream_intercept: bool,
     return_to_tray_after_settings: bool,
     hide_to_tray_pending: bool,
-    allow_exit: bool,
 
     cached_qr: Option<CachedQr>,
     qr_error: Option<String>,
@@ -184,6 +168,9 @@ pub struct ScannerApp {
     pub(super) update_phase: UpdatePhase,
     pub(super) available_update: Option<AvailableUpdate>,
     pub(super) installing_update: bool,
+    seen_available_gen: u64,
+    seen_failed_gen: u64,
+    seen_changelog_gen: u64,
     update_banner_dismissed: bool,
     installed_banner_visible: bool,
     pub(super) shortcut_feedback: Option<(bool, String)>,
@@ -232,12 +219,78 @@ impl ScannerApp {
         let whats_new_entries =
             updater::initial_unread_changelogs(unread_since_version.as_deref(), CURRENT_VERSION);
 
+        let ui_visible = Arc::new(AtomicBool::new(!start_hidden_in_tray));
+        let allow_exit = Arc::new(AtomicBool::new(false));
+        let pm_shutdown_done = Arc::new(AtomicBool::new(false));
+        let (pm_cmd_tx, pm_cmd_rx) = mpsc::channel::<PostalMateCommand>();
+
         let repaint_ctx = ctx.clone();
-        let repaint_cb: Arc<dyn Fn() + Send + Sync> =
-            Arc::new(move || repaint_ctx.request_repaint());
+        let repaint_visible = Arc::clone(&ui_visible);
+        let repaint_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            // Avoid calling request_repaint() while the Win32 window is hidden (SW_HIDE):
+            // Windows never delivers WM_PAINT to hidden windows, and requesting redraws on
+            // a hidden eframe/winit window leaves winit spinning in ControlFlow::Poll.
+            if repaint_visible.load(Ordering::SeqCst) {
+                repaint_ctx.request_repaint();
+            }
+        });
+
+        let update_hooks = {
+            let banner_tx = pm_cmd_tx.clone();
+            let notify_tx = pm_cmd_tx.clone();
+            let restart_tx = pm_cmd_tx.clone();
+            let restart_allow_exit = Arc::clone(&allow_exit);
+            let restart_shutdown_done = Arc::clone(&pm_shutdown_done);
+            let restart_ui_visible = Arc::clone(&ui_visible);
+            let restart_ctx = ctx.clone();
+            UpdateHooks {
+                on_banner: Some(Arc::new(move |visual| {
+                    let _ = banner_tx.send(PostalMateCommand::SetUpdateBanner(visual));
+                })),
+                on_notify_available: Some(Arc::new(move |version| {
+                    let _ = notify_tx.send(PostalMateCommand::NotifyUpdateAvailable { version });
+                })),
+                on_ready_to_restart: Some(Arc::new(move || {
+                    restart_allow_exit.store(true, Ordering::SeqCst);
+                    let _ = restart_tx.send(PostalMateCommand::Shutdown);
+                    if restart_ui_visible.load(Ordering::SeqCst) {
+                        restart_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        restart_ctx.request_repaint();
+                    }
+                    // Wait briefly for the Win32 worker thread to remove the tray icon,
+                    // overlays, and global hooks before terminating so no ghost tray icon
+                    // remains and SINGLE_INSTANCE_MUTEX is freed promptly for relaunch.
+                    let deadline = Instant::now() + Duration::from_millis(750);
+                    while !restart_shutdown_done.load(Ordering::SeqCst) && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    std::process::exit(0);
+                })),
+                on_ui_changed: Some(Arc::clone(&repaint_cb)),
+            }
+        };
+
+        let updater = UpdateController::spawn(
+            config.github_repo.clone(),
+            config.update_channel,
+            config.auto_check_updates,
+            update_hooks,
+        );
         let print_worker = PrintWorker::spawn(Some(Arc::clone(&repaint_cb)));
-        let update_worker = UpdateWorker::spawn(Some(Arc::clone(&repaint_cb)));
-        let postalmate = PostalMateHandle::spawn(config.postalmate.clone(), Some(repaint_cb));
+        let postalmate = PostalMateHandle::spawn_with_channel(
+            config.postalmate.clone(),
+            pm_cmd_tx,
+            pm_cmd_rx,
+            PostalMateRuntime {
+                start_hidden_in_tray,
+                ui_visible: Arc::clone(&ui_visible),
+                allow_exit: Arc::clone(&allow_exit),
+                shutdown_done: Arc::clone(&pm_shutdown_done),
+                updater: Some(updater.clone()),
+                wake_ui: Some(Arc::clone(&repaint_cb)),
+            },
+        );
         if just_updated {
             postalmate.send(PostalMateCommand::NotifyUpdated {
                 version: CURRENT_VERSION.to_string(),
@@ -247,19 +300,10 @@ impl ScannerApp {
         print_worker.refresh_printers();
         // Queue the changelog first: the worker is serial and the check waits 1 s.
         if auto_open_whats_new {
-            update_worker.fetch_changelog(
-                config.github_repo.clone(),
-                unread_since_version.clone(),
-                CURRENT_VERSION.to_string(),
-            );
+            updater.fetch_changelog(unread_since_version.clone(), CURRENT_VERSION.to_string());
         }
         if config.auto_check_updates {
-            update_worker.check(
-                config.github_repo.clone(),
-                config.update_channel,
-                true,
-                Some(Duration::from_secs(1)),
-            );
+            updater.check_silent(Some(Duration::from_secs(1)));
         }
 
         Self {
@@ -272,15 +316,16 @@ impl ScannerApp {
             state: ScannerStateMachine::new(),
             scan_buffer: ScanBuffer::new(),
             print_worker,
-            update_worker,
+            updater,
             postalmate,
             postalmate_status: PostalMateStatus::default(),
+            ui_visible,
+            allow_exit,
             last_pm_injection: None,
             summoned_from_postalmate: false,
             from_postalmate_stream_intercept: false,
             return_to_tray_after_settings: false,
             hide_to_tray_pending: false,
-            allow_exit: false,
             cached_qr: None,
             qr_error: None,
             clipboard_failed: false,
@@ -305,6 +350,9 @@ impl ScannerApp {
             update_phase: UpdatePhase::Idle,
             available_update: None,
             installing_update: false,
+            seen_available_gen: 0,
+            seen_failed_gen: 0,
+            seen_changelog_gen: 0,
             update_banner_dismissed: false,
             installed_banner_visible: just_installed,
             shortcut_feedback: None,
@@ -361,11 +409,9 @@ impl ScannerApp {
         let since = self.unread_since_version.clone();
         self.whats_new_entries =
             updater::initial_unread_changelogs(since.as_deref(), CURRENT_VERSION);
-        self.update_worker.fetch_changelog(
-            self.config.github_repo.trim().to_string(),
-            since,
-            CURRENT_VERSION.to_string(),
-        );
+        self.sync_updater_settings();
+        self.updater
+            .fetch_changelog(since, CURRENT_VERSION.to_string());
     }
 
     pub(super) fn close_whats_new(&mut self) {
@@ -412,32 +458,46 @@ impl ScannerApp {
             .print(ScannerStateMachine::test_print_job(), self.config.clone());
     }
 
-    pub(super) fn check_for_updates(&mut self) {
-        self.update_phase = UpdatePhase::Checking;
-        self.update_worker.check(
+    fn sync_updater_settings(&self) {
+        self.updater.update_settings(
             self.config.github_repo.trim().to_string(),
             self.config.update_channel,
-            false,
-            None,
+            self.config.auto_check_updates,
         );
     }
 
+    pub(super) fn check_for_updates(&mut self) {
+        self.sync_updater_settings();
+        self.updater.check_manual();
+        self.sync_update_state();
+    }
+
     pub(super) fn start_update_install(&mut self) {
-        if self.installing_update {
-            return;
-        }
-        if let Some(update) = self.available_update.clone() {
-            self.installing_update = true;
+        self.save_config_now();
+        if self.updater.start_install().is_some() {
             self.update_banner_dismissed = false;
-            let version = update.version.clone();
-            self.update_phase = UpdatePhase::Downloading {
-                downloaded: 0,
-                total: None,
-            };
-            self.postalmate.send(PostalMateCommand::SetUpdateBanner(
-                UpdateBannerVisual::Downloading { version, pct: None },
-            ));
-            self.update_worker.install(update);
+        }
+        self.sync_update_state();
+    }
+
+    fn sync_update_state(&mut self) {
+        let snap = self.updater.snapshot();
+        self.update_phase = snap.phase;
+        self.available_update = snap.available_update;
+        self.installing_update = snap.installing_update;
+        if snap.available_generation != self.seen_available_gen {
+            self.seen_available_gen = snap.available_generation;
+            self.update_banner_dismissed = false;
+        }
+        if snap.failed_generation != self.seen_failed_gen {
+            self.seen_failed_gen = snap.failed_generation;
+            self.update_banner_dismissed = false;
+        }
+        if snap.changelog_generation != self.seen_changelog_gen {
+            self.seen_changelog_gen = snap.changelog_generation;
+            if let Some(entries) = snap.latest_changelogs {
+                self.whats_new_entries = entries;
+            }
         }
     }
 
@@ -464,6 +524,7 @@ impl ScannerApp {
 
     pub(super) fn save_config_now(&mut self) {
         if self.config_dirty_at.take().is_some() {
+            self.sync_updater_settings();
             self.postalmate.send(PostalMateCommand::UpdateConfig(
                 self.config.postalmate.clone(),
             ));
@@ -513,9 +574,7 @@ impl ScannerApp {
             }
         }
 
-        while let Some(event) = self.update_worker.try_recv() {
-            self.handle_update_event(event, ctx);
-        }
+        self.sync_update_state();
 
         while let Some(event) = self.postalmate.try_recv() {
             self.handle_postalmate_event(event, ctx, now);
@@ -531,6 +590,7 @@ impl ScannerApp {
 
     pub(super) fn dismiss_qr_hub_to_dropoff(&mut self, ctx: &egui::Context) {
         self.window_view = WindowView::Hidden;
+        self.ui_visible.store(false, Ordering::SeqCst);
         self.settings_open = false;
         self.whats_new_open = false;
         self.manual_input_open = false;
@@ -545,6 +605,7 @@ impl ScannerApp {
 
     pub(super) fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.window_view = WindowView::Hidden;
+        self.ui_visible.store(false, Ordering::SeqCst);
         self.settings_open = false;
         self.whats_new_open = false;
         self.manual_input_open = false;
@@ -557,6 +618,7 @@ impl ScannerApp {
     }
 
     fn focus_egui_viewport(&self, ctx: &egui::Context) {
+        self.ui_visible.store(true, Ordering::SeqCst);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -625,24 +687,14 @@ impl ScannerApp {
                 self.focus_egui_viewport(ctx);
             }
             PostalMateEvent::BackgroundUpdateCheck => {
-                if self.config.auto_check_updates
-                    && !self.installing_update
-                    && self.available_update.is_none()
-                    && self.update_phase != UpdatePhase::Checking
-                {
-                    self.update_worker.check(
-                        self.config.github_repo.trim().to_string(),
-                        self.config.update_channel,
-                        true,
-                        None,
-                    );
-                }
+                self.sync_updater_settings();
+                self.updater.check_background();
             }
             PostalMateEvent::InstallUpdateFromBanner => {
                 self.start_update_install();
             }
             PostalMateEvent::ExitRequested => {
-                self.allow_exit = true;
+                self.allow_exit.store(true, Ordering::SeqCst);
                 self.save_config_now();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -678,112 +730,6 @@ impl ScannerApp {
             PostalMateEvent::ConfigUpdated(pm_cfg) => {
                 self.config.postalmate = pm_cfg;
                 let _ = self.config.save();
-            }
-        }
-    }
-
-    fn handle_update_event(&mut self, event: UpdateEvent, ctx: &egui::Context) {
-        match event {
-            UpdateEvent::Checking => {
-                if !self.installing_update {
-                    self.update_phase = UpdatePhase::Checking;
-                }
-            }
-            // A check that finishes while an install is queued or running must not touch
-            // install state (the worker runs commands in order, so this does happen).
-            UpdateEvent::UpToDate { .. }
-            | UpdateEvent::Available(_)
-            | UpdateEvent::Error { .. }
-                if self.installing_update => {}
-            UpdateEvent::UpToDate { .. } => {
-                self.update_phase = UpdatePhase::UpToDate;
-                self.available_update = None;
-                self.postalmate.send(PostalMateCommand::SetUpdateBanner(
-                    UpdateBannerVisual::Hidden,
-                ));
-            }
-            UpdateEvent::Available(update) => {
-                self.update_phase = UpdatePhase::Available;
-                let version = update.version.clone();
-                self.available_update = Some(update);
-                self.update_banner_dismissed = false;
-                self.postalmate.send(PostalMateCommand::SetUpdateBanner(
-                    UpdateBannerVisual::Available {
-                        version: version.clone(),
-                    },
-                ));
-                self.postalmate
-                    .send(PostalMateCommand::NotifyUpdateAvailable { version });
-            }
-            UpdateEvent::DownloadProgress { downloaded, total } => {
-                self.installing_update = true;
-                self.update_phase = UpdatePhase::Downloading { downloaded, total };
-                if let Some(version) = self.available_update.as_ref().map(|u| u.version.clone()) {
-                    let pct = total
-                        .filter(|&t| t > 0)
-                        .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
-                    self.postalmate.send(PostalMateCommand::SetUpdateBanner(
-                        UpdateBannerVisual::Downloading { version, pct },
-                    ));
-                }
-            }
-            UpdateEvent::Verifying => {
-                self.update_phase = UpdatePhase::Verifying;
-                if let Some(version) = self.available_update.as_ref().map(|u| u.version.clone()) {
-                    self.postalmate.send(PostalMateCommand::SetUpdateBanner(
-                        UpdateBannerVisual::Verifying { version },
-                    ));
-                }
-            }
-            UpdateEvent::ReadyToRestart => {
-                self.update_phase = UpdatePhase::ReadyToRestart;
-                if let Some(version) = self.available_update.as_ref().map(|u| u.version.clone()) {
-                    self.postalmate.send(PostalMateCommand::SetUpdateBanner(
-                        UpdateBannerVisual::Restarting { version },
-                    ));
-                }
-                self.allow_exit = true;
-                self.save_config_now();
-                // Tear down hooks, overlays, and tray icon immediately, then guarantee process
-                // termination even when the eframe window is hidden in the system tray so the
-                // updated executable relaunches cleanly after the admin UAC prompt.
-                self.postalmate.send(PostalMateCommand::Shutdown);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                std::thread::spawn(|| {
-                    std::thread::sleep(Duration::from_millis(300));
-                    std::process::exit(0);
-                });
-            }
-            UpdateEvent::ChangelogsLoaded(entries) => {
-                if !entries.is_empty() {
-                    if let Some(current_entry) = entries
-                        .iter()
-                        .find(|entry| entry.version == CURRENT_VERSION)
-                    {
-                        let _ = updater::save_cached_changelog(
-                            &current_entry.version,
-                            &current_entry.notes,
-                        );
-                    }
-                    self.whats_new_entries = entries;
-                }
-            }
-            UpdateEvent::Error { message, silent } => {
-                self.update_phase = if silent {
-                    UpdatePhase::Idle
-                } else {
-                    UpdatePhase::Error(message)
-                };
-            }
-            UpdateEvent::InstallFailed(message) => {
-                self.installing_update = false;
-                self.update_banner_dismissed = false;
-                self.update_phase = UpdatePhase::InstallFailed(message);
-                if let Some(version) = self.available_update.as_ref().map(|u| u.version.clone()) {
-                    self.postalmate.send(PostalMateCommand::SetUpdateBanner(
-                        UpdateBannerVisual::Failed { version },
-                    ));
-                }
             }
         }
     }
@@ -1892,7 +1838,10 @@ impl eframe::App for ScannerApp {
 
         // Close-to-tray on Windows: OS-level Alt+F4 / close requests hide the window instead
         // of terminating Postal Pro. Only Tray -> Exit Postal Pro or Auto-Update sets `allow_exit`.
-        if cfg!(windows) && ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
+        if cfg!(windows)
+            && ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_exit.load(Ordering::SeqCst)
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             match self.window_view {
                 WindowView::QrHub => self.dismiss_qr_hub_to_dropoff(ctx),
@@ -1902,6 +1851,7 @@ impl eframe::App for ScannerApp {
         }
 
         if cfg!(windows) && self.window_view == WindowView::Hidden {
+            self.ui_visible.store(false, Ordering::SeqCst);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.postalmate.send(PostalMateCommand::HideMainWindow);
             self.flush_config_if_due(ctx, now);
