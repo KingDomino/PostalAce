@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_D, VK_DELETE, VK_ESCAPE, VK_F2, VK_F3,
@@ -21,10 +22,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, SetTimer,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_DIALOGSTART, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_TIMER,
+    IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
+    PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_DIALOGSTART, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+    WM_TIMER,
 };
 
 use crate::config::{AppConfig, PostalMateConfig};
@@ -32,6 +34,13 @@ use crate::postalmate::bridge::{
     bring_window_to_front, execute_inject_tracking, find_window_by_title, get_window_rect,
     hide_window, hwnd, is_grid_popup_open, show_window_and_focus, translate_vk_to_string,
     DropOffControls, PostalMateBridge, SYNTHETIC_TAG,
+};
+use crate::postalmate::cashmate::{cashmate_action_from_vk, CashMateBridge};
+use crate::postalmate::home_hints::{
+    build_cashmate_hint_badges, build_home_hint_badges, build_passive_home_hint_badge,
+    compute_passive_home_hint_rect, hide_home_hints, home_button_shortcut, tab_index_from_vk,
+    update_home_hints, HintBadge, HomeHintsWindow, VK_POSTALPRO_SETTINGS_SHORTCUT,
+    WM_SYNC_HOME_HINTS,
 };
 use crate::postalmate::hud::{HudAction, HudState, HudWindow};
 use crate::postalmate::pmtools::{
@@ -87,10 +96,14 @@ struct WorkerState {
     config: PostalMateConfig,
     bridge: PostalMateBridge,
     pmtools: PmToolsBridge,
+    cashmate: CashMateBridge,
     hud: Option<HudWindow>,
     qr_alias_btn: Option<QrAliasButtonWindow>,
     settings_btn: Option<SettingsButtonWindow>,
     update_banner: Option<UpdateBannerWindow>,
+    home_hints: Option<HomeHintsWindow>,
+    home_ctrl_hint_active: bool,
+    worker_tid: u32,
     update_banner_visual: UpdateBannerVisual,
     last_notified_update_version: Option<String>,
     last_auto_update_check: Instant,
@@ -113,6 +126,7 @@ struct WorkerState {
     last_status: PostalMateStatus,
     last_pm_pid: u32,
     last_pmtools_pid: u32,
+    last_cm_pid: u32,
     hud_message: Option<(String, Instant)>,
     /// Live shadow buffer of characters typed into `TrackingEdit` so we can detect an
     /// unambiguous return QR prefix (`AFNLF`, `UNPK-`, `HR|`) within 3-5 chars and swallow
@@ -270,6 +284,13 @@ impl WorkerState {
             .unwrap_or(HWND(std::ptr::null_mut()))
     }
 
+    fn home_hints_hwnd(&self) -> HWND {
+        self.home_hints
+            .as_ref()
+            .map(HomeHintsWindow::hwnd)
+            .unwrap_or(HWND(std::ptr::null_mut()))
+    }
+
     fn pmtools_btn_hwnd(&self) -> HWND {
         self.pmtools_btn
             .as_ref()
@@ -283,6 +304,7 @@ impl WorkerState {
         self.qr_alias_btn = None;
         self.settings_btn = None;
         self.update_banner = None;
+        self.home_hints = None;
         self.pmtools_btn = None;
     }
 
@@ -352,8 +374,10 @@ pub fn run(
     let qr_alias_btn = QrAliasButtonWindow::create();
     let settings_btn = SettingsButtonWindow::create();
     let update_banner = UpdateBannerWindow::create();
+    let home_hints = HomeHintsWindow::create();
     let pmtools_btn = PmToolsCheckAllWindow::create();
     let tray = TrayIcon::create();
+    let worker_tid = unsafe { GetCurrentThreadId() };
     let hmod = unsafe { GetModuleHandleW(None).unwrap_or_default() };
 
     let kb_hook = unsafe {
@@ -386,10 +410,14 @@ pub fn run(
         config: initial_config,
         bridge: PostalMateBridge::new(),
         pmtools: PmToolsBridge::new(),
+        cashmate: CashMateBridge::new(),
         hud,
         qr_alias_btn,
         settings_btn,
         update_banner,
+        home_hints,
+        home_ctrl_hint_active: false,
+        worker_tid,
         update_banner_visual: UpdateBannerVisual::Hidden,
         last_notified_update_version: None,
         last_auto_update_check: Instant::now(),
@@ -412,6 +440,7 @@ pub fn run(
         last_status: PostalMateStatus::default(),
         last_pm_pid: 0,
         last_pmtools_pid: 0,
+        last_cm_pid: 0,
         hud_message: None,
         qr_shadow_buf: String::new(),
         qr_shadow_last_key: None,
@@ -443,6 +472,13 @@ pub fn run(
                 unsafe { PostQuitMessage(0) };
                 break;
             }
+        } else if msg.message == WM_SYNC_HOME_HINTS {
+            let ctrl_override = match msg.wParam.0 {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            };
+            sync_home_hints_immediate(ctrl_override);
         } else {
             unsafe {
                 let _ = TranslateMessage(&msg);
@@ -497,6 +533,11 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
         Hide,
         Update(i32, i32, i32, i32, UpdateBannerVisual),
     }
+    enum HomeHintsOp {
+        None,
+        Hide,
+        Update(Vec<HintBadge>),
+    }
     enum PmToolsBtnOp {
         None,
         Hide,
@@ -508,6 +549,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
     let mut qr_alias_btn_op = QrAliasBtnOp::None;
     let mut settings_btn_op = SettingsBtnOp::None;
     let mut update_banner_op = UpdateBannerOp::None;
+    let mut home_hints_op = HomeHintsOp::None;
     let mut pmtools_btn_op = PmToolsBtnOp::None;
 
     WORKER.with(|cell| {
@@ -761,6 +803,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             qr_alias_btn_op = QrAliasBtnOp::Hide;
             settings_btn_op = SettingsBtnOp::Hide;
             update_banner_op = UpdateBannerOp::Hide;
+            home_hints_op = HomeHintsOp::Hide;
             pmtools_btn_op = PmToolsBtnOp::Hide;
             if let Some(tray) = &st.tray {
                 tray.update_state(
@@ -778,9 +821,24 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             return;
         }
 
-        // 3. Refresh live PostalMate & PMTools windows and controls (timeout-safe, multi-PID aware)
+        // 3. Refresh live PostalMate, PMTools & CashMate windows and controls (timeout-safe)
         let c = st.bridge.refresh();
         let pmtools = st.pmtools.refresh();
+        let cm = st.cashmate.refresh();
+
+        if cm.process_id != st.last_cm_pid {
+            let prev = st.last_cm_pid;
+            st.last_cm_pid = cm.process_id;
+            if cm.process_id == 0 {
+                log_pm(&format!("CashMate closed (prev pid={prev})"));
+                st.cashmate.reset();
+            } else {
+                log_pm(&format!(
+                    "CashMate detected (pid={} prev={prev})",
+                    cm.process_id
+                ));
+            }
+        }
 
         if pmtools.process_id != st.last_pmtools_pid {
             let prev = st.last_pmtools_pid;
@@ -1114,6 +1172,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             st.qr_alias_btn_hwnd(),
             st.settings_btn_hwnd(),
             st.update_banner_hwnd(),
+            st.home_hints_hwnd(),
         ];
         let pm_foreground = st.bridge.is_postalmate_foreground(&overlay_hwnds);
 
@@ -1157,6 +1216,30 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                     UpdateBannerOp::Update(ux, uy, uw, uh, st.update_banner_visual.clone());
             } else {
                 update_banner_op = UpdateBannerOp::Hide;
+            }
+        }
+
+        // Home Screen & CashMate hold-Ctrl shortcut preview + quiet Home Screen passive hint:
+        // - On PostalMate Home Screen: normally shows ONLY a small "Hold CTRL - See Keyboard
+        //   Shortcuts" pill; while Ctrl is held, displays Ctrl+1..5 tab & Ctrl+<key> pills.
+        // - On CashMate POS Register: stays completely hidden unless Ctrl is held, then shows
+        //   Ctrl+M (Mailbox), Ctrl+S (Ship), and Ctrl+Enter (Total).
+        if st.home_hints.is_some() {
+            let ctrl_only =
+                is_key_down(VK_CONTROL.0) && !is_key_down(VK_SHIFT.0) && !is_key_down(VK_MENU.0);
+            st.home_ctrl_hint_active = ctrl_only;
+            let cm_foreground = st.cashmate.is_cashmate_foreground(&overlay_hwnds);
+            let badges = compute_shortcut_hint_overlay_badges(
+                st,
+                &c,
+                pm_foreground,
+                cm_foreground,
+                ctrl_only,
+            );
+            if badges.is_empty() {
+                home_hints_op = HomeHintsOp::Hide;
+            } else {
+                home_hints_op = HomeHintsOp::Update(badges);
             }
         }
 
@@ -1276,6 +1359,11 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
         UpdateBannerOp::None => {}
         UpdateBannerOp::Hide => hide_update_banner(),
         UpdateBannerOp::Update(ux, uy, uw, uh, vis) => update_update_banner(ux, uy, uw, uh, vis),
+    }
+    match home_hints_op {
+        HomeHintsOp::None => {}
+        HomeHintsOp::Hide => hide_home_hints(),
+        HomeHintsOp::Update(badges) => update_home_hints(badges),
     }
     match pmtools_btn_op {
         PmToolsBtnOp::None => {}
@@ -1529,6 +1617,165 @@ fn compute_hud_bounds(
     (x, y, w, h)
 }
 
+fn compute_shortcut_hint_overlay_badges(
+    st: &WorkerState,
+    c: &DropOffControls,
+    pm_foreground: bool,
+    cm_foreground: bool,
+    ctrl_only: bool,
+) -> Vec<HintBadge> {
+    if !st.config.enabled {
+        return Vec::new();
+    }
+
+    if pm_foreground
+        && st.config.home_screen_shortcuts
+        && c.is_main_ship_visible
+        && !c.is_dropoff_open()
+        && c.main_ship_window != 0
+        && unsafe { !IsIconic(hwnd(c.main_ship_window)).as_bool() }
+        && !st.bridge.has_open_modal_over_main_ship()
+    {
+        return compute_home_hint_overlay_badges(st, c, ctrl_only);
+    }
+
+    if cm_foreground
+        && ctrl_only
+        && st.config.cashmate_shortcuts
+        && st.cashmate.current.is_register_open()
+        && !st.cashmate.has_open_modal_over_register()
+    {
+        let btns = st.cashmate.visible_shortcut_button_rects();
+        return build_cashmate_hint_badges(&btns);
+    }
+
+    Vec::new()
+}
+
+fn compute_home_hint_overlay_badges(
+    st: &WorkerState,
+    c: &DropOffControls,
+    ctrl_only: bool,
+) -> Vec<HintBadge> {
+    if !ctrl_only {
+        // Passive mode: only show a single small, unintrusive hint near the bottom of Home.
+        let (anchor_rect, is_page_ctrl) = if c.main_page_control != 0 {
+            let Some(r) = get_window_rect(hwnd(c.main_page_control)) else {
+                return Vec::new();
+            };
+            (r, true)
+        } else if c.main_other_activities_tab != 0 {
+            let Some(r) = get_window_rect(hwnd(c.main_other_activities_tab)) else {
+                return Vec::new();
+            };
+            (r, false)
+        } else {
+            return Vec::new();
+        };
+        let footer_top = if c.main_ship_footer_panel != 0 {
+            get_window_rect(hwnd(c.main_ship_footer_panel))
+                .map(|r| r.top)
+                .unwrap_or(anchor_rect.bottom + 140)
+        } else {
+            anchor_rect.bottom + 140
+        };
+        let Some(hint_rect) = compute_passive_home_hint_rect(
+            anchor_rect,
+            is_page_ctrl,
+            footer_top,
+            SETTINGS_BTN_WIDTH,
+            UPDATE_BANNER_WIDTH,
+            st.update_banner_visual.is_visible(),
+        ) else {
+            return Vec::new();
+        };
+        return vec![build_passive_home_hint_badge(hint_rect)];
+    }
+
+    // Active hold-Ctrl mode: show Ctrl+1..5 tab pills and Ctrl+<key> action button pills.
+    let tab_list = st.bridge.get_home_tab_list_info().map(|info| {
+        (
+            info.rect,
+            info.count,
+            info.cur_sel,
+            info.top_index,
+            info.item_height,
+        )
+    });
+
+    let mut action_buttons: Vec<(&'static str, RECT)> = Vec::new();
+    for (caption, btn_raw) in &c.main_tab_buttons {
+        if let Some((_, label)) = home_button_shortcut(&c.main_active_tab_name, caption) {
+            if let Some(rect) = get_window_rect(hwnd(*btn_raw)) {
+                action_buttons.push((label, rect));
+            }
+        }
+    }
+
+    let settings_btn_rect =
+        if st.config.show_other_activities_settings_button && c.main_other_activities_tab != 0 {
+            compute_other_activities_settings_bounds(c).map(|(x, y, w, h)| RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            })
+        } else {
+            None
+        };
+
+    let pos_btn_rect = (c.main_pos_button != 0)
+        .then(|| get_window_rect(hwnd(c.main_pos_button)))
+        .flatten();
+    let help_btn_rect = (c.main_help_button != 0)
+        .then(|| get_window_rect(hwnd(c.main_help_button)))
+        .flatten();
+
+    build_home_hint_badges(
+        tab_list,
+        &action_buttons,
+        settings_btn_rect,
+        pos_btn_rect,
+        help_btn_rect,
+    )
+}
+
+fn sync_home_hints_immediate(ctrl_override: Option<bool>) {
+    let badges = WORKER.with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return None;
+        };
+        let st = borrow.as_ref()?;
+        st.home_hints.as_ref()?;
+        let overlay_hwnds = [
+            st.hud_hwnd(),
+            st.qr_alias_btn_hwnd(),
+            st.settings_btn_hwnd(),
+            st.update_banner_hwnd(),
+            st.home_hints_hwnd(),
+        ];
+        let pm_foreground = st.bridge.is_postalmate_foreground(&overlay_hwnds);
+        let cm_foreground = st.cashmate.is_cashmate_foreground(&overlay_hwnds);
+        let ctrl_only = ctrl_override.unwrap_or_else(|| {
+            is_key_down(VK_CONTROL.0) && !is_key_down(VK_SHIFT.0) && !is_key_down(VK_MENU.0)
+        });
+        Some(compute_shortcut_hint_overlay_badges(
+            st,
+            &st.bridge.current,
+            pm_foreground,
+            cm_foreground,
+            ctrl_only,
+        ))
+    });
+    if let Some(badges) = badges {
+        if badges.is_empty() {
+            hide_home_hints();
+        } else {
+            update_home_hints(badges);
+        }
+    }
+}
+
 fn is_key_down(vk: u16) -> bool {
     (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
 }
@@ -1598,10 +1845,59 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
         }
 
         let vk = kb.vkCode as u16;
+        let is_ctrl_vk = vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0;
+        let is_shift_or_alt_vk = vk == VK_SHIFT.0
+            || vk == VK_LSHIFT.0
+            || vk == VK_RSHIFT.0
+            || vk == VK_MENU.0
+            || vk == VK_LMENU.0
+            || vk == VK_RMENU.0;
 
         // While actively capturing an intercepted return QR stream, swallow non-modifier
         // WM_KEYUP events too so PostalMate never sees stray key-ups.
         if msg == WM_KEYUP {
+            if is_ctrl_vk || is_shift_or_alt_vk {
+                WORKER.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(st) = borrow.as_mut() {
+                            let home_active = st.config.home_screen_shortcuts
+                                && st.bridge.current.is_main_ship_visible
+                                && !st.bridge.current.is_dropoff_open();
+                            let cm_active = st.config.cashmate_shortcuts
+                                && st.cashmate.current.is_register_open();
+                            if st.config.enabled
+                                && (home_active || cm_active || st.home_ctrl_hint_active)
+                            {
+                                let other_ctrl = if vk == VK_LCONTROL.0 {
+                                    is_key_down(VK_RCONTROL.0)
+                                } else if vk == VK_RCONTROL.0 {
+                                    is_key_down(VK_LCONTROL.0)
+                                } else {
+                                    false
+                                };
+                                if is_ctrl_vk && !other_ctrl {
+                                    if st.home_ctrl_hint_active {
+                                        st.home_ctrl_hint_active = false;
+                                        let _ = PostThreadMessageW(
+                                            st.worker_tid,
+                                            WM_SYNC_HOME_HINTS,
+                                            WPARAM(2),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                } else {
+                                    let _ = PostThreadMessageW(
+                                        st.worker_tid,
+                                        WM_SYNC_HOME_HINTS,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             let swallow_up = WORKER.with(|cell| {
                 cell.try_borrow()
                     .ok()
@@ -1645,9 +1941,59 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                 st.qr_alias_btn_hwnd(),
                 st.settings_btn_hwnd(),
                 st.update_banner_hwnd(),
+                st.home_hints_hwnd(),
             ];
             if !st.bridge.is_postalmate_foreground(&overlay_hwnds) {
                 st.reset_qr_shadow();
+                if st.config.cashmate_shortcuts
+                    && st.cashmate.is_cashmate_foreground(&overlay_hwnds)
+                    && st.cashmate.current.is_register_open()
+                    && !st.cashmate.has_open_modal_over_register()
+                {
+                    if is_ctrl_vk && !shift && !alt {
+                        if !st.home_ctrl_hint_active {
+                            st.home_ctrl_hint_active = true;
+                            let _ = PostThreadMessageW(
+                                st.worker_tid,
+                                WM_SYNC_HOME_HINTS,
+                                WPARAM(1),
+                                LPARAM(0),
+                            );
+                        }
+                        return false;
+                    }
+                    if is_shift_or_alt_vk {
+                        if st.home_ctrl_hint_active {
+                            st.home_ctrl_hint_active = false;
+                            let _ = PostThreadMessageW(
+                                st.worker_tid,
+                                WM_SYNC_HOME_HINTS,
+                                WPARAM(2),
+                                LPARAM(0),
+                            );
+                        }
+                        return false;
+                    }
+                    if ctrl && !shift && !alt {
+                        if let Some(action) = cashmate_action_from_vk(vk) {
+                            if st.cashmate.trigger_action(action) {
+                                log_pm(&format!(
+                                    "cashmate_nav: {} -> {}",
+                                    action.key_label(),
+                                    action.display_name()
+                                ));
+                                st.home_ctrl_hint_active = false;
+                                let _ = PostThreadMessageW(
+                                    st.worker_tid,
+                                    WM_SYNC_HOME_HINTS,
+                                    WPARAM(2),
+                                    LPARAM(0),
+                                );
+                                return true;
+                            }
+                        }
+                    }
+                }
                 return false;
             }
 
@@ -1682,6 +2028,124 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                     }
                 }
                 return true;
+            }
+
+            // Home Screen (TFormMainShip) keyboard navigation & instant hold-Ctrl hint sync:
+            if st.config.home_screen_shortcuts
+                && st.bridge.current.is_main_ship_visible
+                && !st.bridge.current.is_dropoff_open()
+                && !st.bridge.has_open_modal_over_main_ship()
+            {
+                if is_ctrl_vk && !shift && !alt {
+                    if !st.home_ctrl_hint_active {
+                        st.home_ctrl_hint_active = true;
+                        let _ = PostThreadMessageW(
+                            st.worker_tid,
+                            WM_SYNC_HOME_HINTS,
+                            WPARAM(1),
+                            LPARAM(0),
+                        );
+                    }
+                    return false;
+                }
+                if is_shift_or_alt_vk {
+                    if st.home_ctrl_hint_active {
+                        st.home_ctrl_hint_active = false;
+                        let _ = PostThreadMessageW(
+                            st.worker_tid,
+                            WM_SYNC_HOME_HINTS,
+                            WPARAM(2),
+                            LPARAM(0),
+                        );
+                    }
+                    return false;
+                }
+
+                if ctrl && !shift && !alt {
+                    // 1. Ctrl+1..5 switches Home Screen tabs (top row or numpad).
+                    if let Some(tab_idx) = tab_index_from_vk(vk) {
+                        if st.bridge.select_home_tab(tab_idx) {
+                            log_pm(&format!(
+                                "home_nav: Ctrl+{} -> tab index {tab_idx}",
+                                tab_idx + 1
+                            ));
+                            return true;
+                        }
+                    }
+
+                    // 2. Ctrl+<letter> clicks the matching visible button on the active tab.
+                    let active_tab = st.bridge.current.main_active_tab_name.clone();
+                    let matched_btn =
+                        st.bridge
+                            .current
+                            .main_tab_buttons
+                            .iter()
+                            .find_map(|(caption, btn_raw)| {
+                                let (btn_vk, label) = home_button_shortcut(&active_tab, caption)?;
+                                (btn_vk == vk).then(|| (label, caption.clone(), *btn_raw))
+                            });
+                    if let Some((label, caption, btn_raw)) = matched_btn {
+                        let is_dropoff = caption.to_ascii_lowercase().contains("drop-off");
+                        if st.bridge.click_home_button(btn_raw, is_dropoff) {
+                            log_pm(&format!("home_nav: {label} -> {caption}"));
+                            let _ = PostThreadMessageW(
+                                st.worker_tid,
+                                WM_SYNC_HOME_HINTS,
+                                WPARAM(2),
+                                LPARAM(0),
+                            );
+                            return true;
+                        }
+                    }
+
+                    // 3. Ctrl+S on Other Activities opens Postal Pro Settings (when shown).
+                    if vk == VK_POSTALPRO_SETTINGS_SHORTCUT
+                        && st.config.show_other_activities_settings_button
+                        && st.bridge.current.main_other_activities_tab != 0
+                    {
+                        log_pm("home_nav: Ctrl+S -> Postal Pro Settings");
+                        let _ = PostThreadMessageW(
+                            st.worker_tid,
+                            WM_SYNC_HOME_HINTS,
+                            WPARAM(2),
+                            LPARAM(0),
+                        );
+                        st.summon_main_window(PostalMateEvent::OpenPostalMateSettings, None);
+                        return true;
+                    }
+
+                    // 4. Footer buttons visible across all tabs: Ctrl+O (P.O.S.), Ctrl+H (Help).
+                    if vk == 0x4F
+                        && st.bridge.current.main_pos_button != 0
+                        && st
+                            .bridge
+                            .click_home_button(st.bridge.current.main_pos_button, false)
+                    {
+                        log_pm("home_nav: Ctrl+O -> P.O.S.");
+                        let _ = PostThreadMessageW(
+                            st.worker_tid,
+                            WM_SYNC_HOME_HINTS,
+                            WPARAM(2),
+                            LPARAM(0),
+                        );
+                        return true;
+                    }
+                    if vk == 0x48
+                        && st.bridge.current.main_help_button != 0
+                        && st
+                            .bridge
+                            .click_home_button(st.bridge.current.main_help_button, false)
+                    {
+                        log_pm("home_nav: Ctrl+H -> Help");
+                        let _ = PostThreadMessageW(
+                            st.worker_tid,
+                            WM_SYNC_HOME_HINTS,
+                            WPARAM(2),
+                            LPARAM(0),
+                        );
+                        return true;
+                    }
+                }
             }
 
             if st.bridge.current.is_dropoff_open() {

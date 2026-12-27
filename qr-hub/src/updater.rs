@@ -17,6 +17,11 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Embedded release notes for the current version, used as an offline fallback for "What's New?".
 pub const CURRENT_CHANGELOG: &str = "\
+- Fixed one-click auto-updates hanging on \"Downloading update...\" while Postal Pro runs hidden in the system tray, with live download percentages, automatic retry on failure, atomic Windows binary replacement, and zero idle tray CPU usage\n\
+- Added PostalMate Home Screen keyboard navigation (Ctrl+1\u{2013}5 to switch tabs, Ctrl+P Parcel, Ctrl+D Drop-Off, and conflict-free shortcuts across all 5 tabs) with hold-Ctrl shortcut badges and a quiet bottom hint\n\
+- Added CashMate POS keyboard shortcuts (Ctrl+S Ship, Ctrl+M Mailbox, Ctrl+Enter Total) with hold-Ctrl badge preview";
+
+const CHANGELOG_0_1_2: &str = "\
 - Re-downloading Postal Pro from the website now automatically stops any running older copy (including v0.1.0), replaces the installed executable in place, and relaunches cleanly\n\
 - Added graceful shutdown signaling between Postal Pro upgrades to clean up tray icons immediately";
 
@@ -69,7 +74,8 @@ const CHANGELOG_2_0_2: &str = "\
 
 /// Embedded release notes by version (newest first), used offline and when a release tag is not yet published.
 pub const EMBEDDED_CHANGELOGS: &[(&str, &str)] = &[
-    ("0.1.2", CURRENT_CHANGELOG),
+    ("0.1.3", CURRENT_CHANGELOG),
+    ("0.1.2", CHANGELOG_0_1_2),
     ("0.1.1", CHANGELOG_0_1_1),
     ("0.1.0", CHANGELOG_0_1_0),
     ("2.1.2", CHANGELOG_2_1_2),

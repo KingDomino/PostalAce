@@ -57,8 +57,25 @@ const BST_CHECKED: usize = 1;
 const EM_SETSEL: u32 = 0x00B1;
 const WM_CLEAR: u32 = 0x0303;
 const EN_CHANGE: usize = 0x0300;
+const LB_SETCURSEL: u32 = 0x0186;
+const LB_GETCURSEL: u32 = 0x0188;
+const LB_GETCOUNT: u32 = 0x018B;
+const LB_GETTOPINDEX: u32 = 0x018E;
+const LB_GETITEMHEIGHT: u32 = 0x01A1;
+const LBN_SELCHANGE: usize = 1;
 const MK_LBUTTON: usize = 0x0001;
 const CROSS_PROC_TIMEOUT_MS: u32 = 50;
+
+/// Snapshot of PostalMate's Home Screen left sidebar `TListBox` tab selector.
+#[derive(Debug, Clone, Copy)]
+pub struct HomeTabListInfo {
+    pub hwnd: isize,
+    pub rect: RECT,
+    pub count: usize,
+    pub cur_sel: Option<usize>,
+    pub top_index: usize,
+    pub item_height: i32,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct DropOffControls {
@@ -66,9 +83,15 @@ pub struct DropOffControls {
     pub dropoff_window: isize,
     pub main_ship_window: isize,
     pub is_main_ship_visible: bool,
+    pub main_tab_listbox: isize,
     pub main_page_control: isize,
+    pub main_active_tab_sheet: isize,
+    pub main_active_tab_name: String,
+    pub main_tab_buttons: Vec<(String, isize)>,
     pub main_other_activities_tab: isize,
     pub main_ship_footer_panel: isize,
+    pub main_pos_button: isize,
+    pub main_help_button: isize,
     pub active_ship_window: isize,
     pub active_ship_footer_panel: isize,
     pub active_ship_footer_left_btn_x: i32,
@@ -552,6 +575,119 @@ impl PostalMateBridge {
             }
         }
         false
+    }
+
+    /// Reads the live geometry and selection state of PostalMate Home Screen's left
+    /// sidebar `TListBox` (timeout-safe so it can never stall on a busy PostalMate thread).
+    pub fn get_home_tab_list_info(&self) -> Option<HomeTabListInfo> {
+        if !self.current.is_main_ship_visible
+            || self.current.is_dropoff_open()
+            || self.current.main_tab_listbox == 0
+        {
+            return None;
+        }
+        let lb = hwnd(self.current.main_tab_listbox);
+        if unsafe { !IsWindow(lb).as_bool() || !IsWindowVisible(lb).as_bool() } {
+            return None;
+        }
+        let rect = get_window_rect(lb)?;
+        let count_raw = send_msg_timeout(lb, LB_GETCOUNT, WPARAM(0), LPARAM(0))? as isize;
+        if count_raw <= 0 {
+            return None;
+        }
+        let cur_raw =
+            send_msg_timeout(lb, LB_GETCURSEL, WPARAM(0), LPARAM(0)).unwrap_or(usize::MAX) as isize;
+        let top_raw =
+            send_msg_timeout(lb, LB_GETTOPINDEX, WPARAM(0), LPARAM(0)).unwrap_or(0) as isize;
+        let item_h_raw =
+            send_msg_timeout(lb, LB_GETITEMHEIGHT, WPARAM(0), LPARAM(0)).unwrap_or(56) as isize;
+        let count = (count_raw as usize).min(16);
+        let item_height = (item_h_raw as i32).clamp(24, 120);
+        Some(HomeTabListInfo {
+            hwnd: self.current.main_tab_listbox,
+            rect,
+            count,
+            cur_sel: (cur_raw >= 0 && (cur_raw as usize) < count).then_some(cur_raw as usize),
+            top_index: top_raw.max(0) as usize,
+            item_height,
+        })
+    }
+
+    /// Switches PostalMate's Home Screen tab (`0 = Ship/Mail`, `1 = Pack/Crate`,
+    /// `2 = Quote`, `3 = Receive/Hold`, `4 = Other Activities`) off the keyboard hook thread
+    /// without moving the user's mouse cursor.
+    pub fn select_home_tab(&self, tab_index: usize) -> bool {
+        let Some(info) = self.get_home_tab_list_info() else {
+            return false;
+        };
+        if tab_index >= info.count {
+            return false;
+        }
+        if info.cur_sel == Some(tab_index) {
+            return true;
+        }
+
+        let lb_raw = info.hwnd;
+        let prev_sheet = self.current.main_active_tab_sheet;
+        let top_index = info.top_index;
+        let item_height = info.item_height;
+        let width = (info.rect.right - info.rect.left).max(40);
+
+        thread::spawn(move || {
+            let lb = hwnd(lb_raw);
+            if unsafe { !IsWindow(lb).as_bool() || !IsWindowEnabled(lb).as_bool() } {
+                return;
+            }
+            // Primary: LB_SETCURSEL + WM_COMMAND(LBN_SELCHANGE) directly triggers Delphi's
+            // TCustomListBox.CNCommand -> OnClick without touching mouse capture or VK_CONTROL.
+            let _ = send_msg_timeout(lb, LB_SETCURSEL, WPARAM(tab_index), LPARAM(0));
+            if let Ok(parent) = unsafe { GetParent(lb) } {
+                if !parent.0.is_null() {
+                    let ctrl_id = (unsafe { GetDlgCtrlID(lb) } as usize) & 0xFFFF;
+                    let wp = WPARAM((LBN_SELCHANGE << 16) | ctrl_id);
+                    let _ = unsafe { PostMessageW(parent, WM_COMMAND, wp, LPARAM(lb.0 as isize)) };
+                }
+            }
+
+            // Wait briefly to see if the previous TTabSheet hid (meaning tab switched).
+            for _ in 0..5 {
+                thread::sleep(Duration::from_millis(12));
+                if prev_sheet == 0 || unsafe { !IsWindowVisible(hwnd(prev_sheet)).as_bool() } {
+                    return;
+                }
+            }
+
+            // Fallback: post client-area left click directly to the target row inside TListBox.
+            if tab_index >= top_index {
+                let rel_y = ((tab_index - top_index) as i32) * item_height + item_height / 2;
+                let rel_x = (width / 2).clamp(10, width - 10);
+                let lp = LPARAM(((rel_y as isize) << 16) | ((rel_x as isize) & 0xFFFF));
+                let _ = unsafe { PostMessageW(lb, WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), lp) };
+                let _ = unsafe { PostMessageW(lb, WM_LBUTTONUP, WPARAM(0), lp) };
+            }
+        });
+        true
+    }
+
+    /// Clicks a visible, enabled Home Screen `TBitBtn` via `BM_CLICK` (never steals cursor).
+    /// When `is_dropoff` is true, also focuses Drop-Off's tracking input once open.
+    pub fn click_home_button(&self, btn_raw: isize, is_dropoff: bool) -> bool {
+        if btn_raw == 0 || !self.current.is_main_ship_visible || self.current.is_dropoff_open() {
+            return false;
+        }
+        let btn = hwnd(btn_raw);
+        if unsafe {
+            !IsWindow(btn).as_bool()
+                || !IsWindowVisible(btn).as_bool()
+                || !IsWindowEnabled(btn).as_bool()
+        } {
+            return false;
+        }
+        let _ = unsafe { PostMessageW(btn, BM_CLICK, WPARAM(0), LPARAM(0)) };
+        if is_dropoff {
+            focus_dropoff_when_ready_async(self.current.process_id);
+        }
+        true
     }
 
     /// Keyboard / HUD (`F4` or "Carrier Menu") carrier dropdown opener for the active row in
@@ -1458,23 +1594,51 @@ fn populate_main_ship_children(c: &mut DropOffControls) {
             continue;
         }
         let cls = get_class_name(h);
-        if cls == "TPageControl" && c.main_page_control == 0 {
+        if cls == "TListBox" && c.main_tab_listbox == 0 {
+            c.main_tab_listbox = h.0 as isize;
+        } else if cls == "TPageControl" && c.main_page_control == 0 {
             c.main_page_control = h.0 as isize;
-        } else if cls == "TBitBtn" {
-            let txt = normalize_caption(&get_window_text_safe(h)).to_ascii_lowercase();
-            if c.main_dropoff_button == 0 && txt.contains("drop-off") {
-                c.main_dropoff_button = h.0 as isize;
-            } else if c.main_ship_footer_panel == 0 && (txt == "p.o.s." || txt == "help") {
-                if let Ok(parent) = unsafe { GetParent(h) } {
-                    if !parent.0.is_null() && get_class_name(parent) == "TPanel" {
-                        c.main_ship_footer_panel = parent.0 as isize;
-                    }
-                }
-            }
         } else if cls == "TTabSheet" {
             let txt = normalize_caption(&get_window_text_safe(h));
+            if c.main_active_tab_sheet == 0 {
+                c.main_active_tab_sheet = h.0 as isize;
+                c.main_active_tab_name = txt.clone();
+            }
             if txt.eq_ignore_ascii_case("Other Activities") {
                 c.main_other_activities_tab = h.0 as isize;
+            }
+        } else if cls == "TBitBtn" {
+            let caption = normalize_caption(&get_window_text_safe(h));
+            let txt = caption.to_ascii_lowercase();
+            if txt == "p.o.s." {
+                if c.main_pos_button == 0 {
+                    c.main_pos_button = h.0 as isize;
+                }
+                if c.main_ship_footer_panel == 0 {
+                    if let Ok(parent) = unsafe { GetParent(h) } {
+                        if !parent.0.is_null() && get_class_name(parent) == "TPanel" {
+                            c.main_ship_footer_panel = parent.0 as isize;
+                        }
+                    }
+                }
+            } else if txt == "help" {
+                if c.main_help_button == 0 {
+                    c.main_help_button = h.0 as isize;
+                }
+                if c.main_ship_footer_panel == 0 {
+                    if let Ok(parent) = unsafe { GetParent(h) } {
+                        if !parent.0.is_null() && get_class_name(parent) == "TPanel" {
+                            c.main_ship_footer_panel = parent.0 as isize;
+                        }
+                    }
+                }
+            } else {
+                if c.main_dropoff_button == 0 && txt.contains("drop-off") {
+                    c.main_dropoff_button = h.0 as isize;
+                }
+                if unsafe { IsWindowEnabled(h).as_bool() } {
+                    c.main_tab_buttons.push((caption, h.0 as isize));
+                }
             }
         }
     }
@@ -2390,6 +2554,25 @@ pub fn get_window_text_safe(h: HWND) -> String {
         let n = copied.min(buf.len().saturating_sub(1));
         String::from_utf16_lossy(&buf[..n])
     }
+}
+
+fn send_msg_timeout(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<usize> {
+    if h.0.is_null() || unsafe { !IsWindow(h).as_bool() || IsHungAppWindow(h).as_bool() } {
+        return None;
+    }
+    let mut out: usize = 0;
+    let res = unsafe {
+        SendMessageTimeoutW(
+            h,
+            msg,
+            wp,
+            lp,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            CROSS_PROC_TIMEOUT_MS,
+            Some(&mut out),
+        )
+    };
+    (res.0 != 0).then_some(out)
 }
 
 fn is_checkbox_checked_safe(h: HWND) -> bool {

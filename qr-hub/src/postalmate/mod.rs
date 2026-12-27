@@ -8,6 +8,10 @@
 #[cfg(windows)]
 mod bridge;
 #[cfg(windows)]
+mod cashmate;
+#[cfg(windows)]
+mod home_hints;
+#[cfg(windows)]
 mod hud;
 #[cfg(windows)]
 mod pmtools;

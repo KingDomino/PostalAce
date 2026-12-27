@@ -633,6 +633,24 @@ fn postalmate_section(app: &mut ScannerApp, ui: &mut Ui, changed: &mut bool) {
         {
             *changed = true;
         }
+        if ui
+            .checkbox(
+                &mut app.config.postalmate.home_screen_shortcuts,
+                "Home Screen: Enable Ctrl+1\u{2013}5 tab & Ctrl+key button shortcuts (hold Ctrl to preview)",
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+        if ui
+            .checkbox(
+                &mut app.config.postalmate.cashmate_shortcuts,
+                "CashMate POS: Enable Ctrl+S (Ship), Ctrl+M (Mailbox), Ctrl+Enter (Total)",
+            )
+            .changed()
+        {
+            *changed = true;
+        }
 
         let reset_font = font_semibold(12.0);
         let reset_w = text_button_width(ui, "Reset Overlay Positions", reset_font.clone(), 12.0);
@@ -705,6 +723,14 @@ fn postalmate_section(app: &mut ScannerApp, ui: &mut Ui, changed: &mut bool) {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 3.0;
                 for (keys, desc) in [
+                    (
+                        "Hold Ctrl (Home)",
+                        "Preview & use Ctrl+1\u{2013}5 tabs and Ctrl+key buttons",
+                    ),
+                    (
+                        "CashMate POS",
+                        "Ctrl+S Ship \u{2022} Ctrl+M Mailbox \u{2022} Ctrl+Enter Total (hold Ctrl)",
+                    ),
                     ("F3", "Toggle Postal Pro (QR Hub) \u{2194} PostalMate"),
                     (
                         "Ctrl+Enter",
