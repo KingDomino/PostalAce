@@ -17,6 +17,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Embedded release notes for the current version, used as an offline fallback for "What's New?".
 pub const CURRENT_CHANGELOG: &str = "\
+- Overhauled Postal Pro auto-clicking across PostalMate and PMTools: prefers zero-cursor direct control messages, waits for user mouse/modifier keys to clear, blocks occluded clicks, and locks fallback clicks to a single virtual-desktop point so cursor drift can no longer trigger unintended drag or box selections\n\
+- Hardened PMTools PIMMS Check All with column-header and scrollbar exclusion, scroll-settled double-click-safe clicks, adaptive check-method selection, and an anti-uncheck guard\n\
+- Improved PostalMate Drop-Off reliability: serialized rapid tracking injections, raised cold-screen ingestion timeout, verified UPS confirm dialog text before accepting, fixed active-row detection below 340 px, fixed reused Delphi dialog auto-skip across multiple transactions, and moved blocking hotkey actions off the low-level keyboard hook\n\
+- Fixed QR Hub's return-focus-after-scan behavior and preserved pending What's New notes when opening Settings from the tray";
+
+const CHANGELOG_0_1_3: &str = "\
 - Fixed one-click auto-updates hanging on \"Downloading update...\" while Postal Pro runs hidden in the system tray, with live download percentages, automatic retry on failure, atomic Windows binary replacement, and zero idle tray CPU usage\n\
 - Added PostalMate Home Screen keyboard navigation (Ctrl+1\u{2013}5 to switch tabs, Ctrl+P Parcel, Ctrl+D Drop-Off, and conflict-free shortcuts across all 5 tabs) with hold-Ctrl shortcut badges and a quiet bottom hint\n\
 - Added CashMate POS keyboard shortcuts (Ctrl+S Ship, Ctrl+M Mailbox, Ctrl+Enter Total) with hold-Ctrl badge preview";
@@ -74,7 +80,8 @@ const CHANGELOG_2_0_2: &str = "\
 
 /// Embedded release notes by version (newest first), used offline and when a release tag is not yet published.
 pub const EMBEDDED_CHANGELOGS: &[(&str, &str)] = &[
-    ("0.1.3", CURRENT_CHANGELOG),
+    ("0.1.4", CURRENT_CHANGELOG),
+    ("0.1.3", CHANGELOG_0_1_3),
     ("0.1.2", CHANGELOG_0_1_2),
     ("0.1.1", CHANGELOG_0_1_1),
     ("0.1.0", CHANGELOG_0_1_0),
@@ -360,7 +367,7 @@ pub struct AvailableUpdate {
     pub release_notes: Option<String>,
 }
 
-/// Commands processed by the background [`UpdateWorker`] thread.
+/// Commands processed by the background [`UpdateController`] worker thread.
 #[derive(Debug, Clone)]
 pub enum UpdateCommand {
     Check {
@@ -377,7 +384,7 @@ pub enum UpdateCommand {
     },
 }
 
-/// Events emitted by the background [`UpdateWorker`] thread.
+/// Events emitted by the background [`UpdateController`] worker thread.
 #[derive(Debug, Clone)]
 pub enum UpdateEvent {
     Checking,
@@ -862,94 +869,9 @@ fn run_command_loop(cmd_rx: Receiver<UpdateCommand>, emit: &dyn Fn(UpdateEvent) 
     }
 }
 
-/// Background worker thread for checking, downloading, verifying, and applying updates.
-pub struct UpdateWorker {
-    tx: Sender<UpdateCommand>,
-    rx: Receiver<UpdateEvent>,
-}
-
-impl UpdateWorker {
-    /// Spawns the background auto-updater worker thread.
-    pub fn spawn(repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<UpdateCommand>();
-        let (evt_tx, evt_rx) = mpsc::channel::<UpdateEvent>();
-
-        thread::Builder::new()
-            .name("update-worker".to_string())
-            .spawn(move || {
-                let emit = |event: UpdateEvent| -> bool {
-                    let ok = evt_tx.send(event).is_ok();
-                    if ok {
-                        if let Some(cb) = &repaint_cb {
-                            cb();
-                        }
-                    }
-                    ok
-                };
-                run_command_loop(cmd_rx, &emit);
-            })
-            .expect("failed to spawn update-worker thread");
-
-        Self {
-            tx: cmd_tx,
-            rx: evt_rx,
-        }
-    }
-
-    /// Triggers an asynchronous GitHub Releases check.
-    pub fn check(
-        &self,
-        repo: String,
-        channel: UpdateChannel,
-        silent: bool,
-        initial_delay: Option<Duration>,
-    ) {
-        let _ = self.tx.send(UpdateCommand::Check {
-            repo,
-            channel,
-            silent,
-            initial_delay,
-        });
-    }
-
-    /// Downloads, verifies SHA-256, self-replaces the binary, and spawns the new process.
-    pub fn install(&self, update: AvailableUpdate) {
-        let _ = self.tx.send(UpdateCommand::Install(update));
-    }
-
-    /// Fetches live release notes for all unread releases between `since_version` and `current_version`.
-    pub fn fetch_changelog(
-        &self,
-        repo: String,
-        since_version: Option<String>,
-        current_version: String,
-    ) {
-        let _ = self.tx.send(UpdateCommand::FetchChangelog {
-            repo,
-            since_version,
-            current_version,
-        });
-    }
-
-    /// Non-blocking poll for the next [`UpdateEvent`].
-    pub fn try_recv(&self) -> Option<UpdateEvent> {
-        self.rx.try_recv().ok()
-    }
-}
-
 #[cfg(feature = "online-updater")]
 fn log_updater(msg: &str) {
-    if let Some(dir) = config_dir() {
-        let _ = fs::create_dir_all(&dir);
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("postalpro.log"))
-        {
-            use std::io::Write;
-            let _ = writeln!(f, "updater: {msg}");
-        }
-    }
+    crate::log::append(&format!("updater: {msg}"));
 }
 
 /// Atomically replaces `exe_path` with `verified_new` on Windows without spawning helper

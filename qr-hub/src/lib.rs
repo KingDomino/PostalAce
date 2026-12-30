@@ -10,6 +10,7 @@ pub mod config;
 pub mod domain;
 pub mod icon;
 pub mod installer;
+pub mod log;
 pub mod postalmate;
 pub mod printer;
 pub mod qr;

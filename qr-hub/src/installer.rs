@@ -662,15 +662,7 @@ mod win32_impl {
         }
     }
 
-    /// Stops any other running Postal Pro instance (`v0.1.0`, `v0.1.1`, or newer) so a
-    /// freshly downloaded executable from the website can overwrite `%LOCALAPPDATA%\PostalPro\PostalPro.exe`
-    /// and relaunch seamlessly.
-    ///
-    /// Sends `WM_POSTALPRO_GRACEFUL_EXIT` to any `PostalProTrayHostClass` host window first
-    /// (allowing `v0.1.2+` to remove its tray icon cleanly), then falls back to
-    /// `TerminateProcess` for older versions (`v0.1.0` / `v0.1.1`) which intercept `WM_CLOSE`
-    /// to stay in the system tray.
-    fn stop_running_postalpro_processes() -> bool {
+    fn find_other_pids_matching(mut pred: impl FnMut(&str) -> bool) -> Vec<u32> {
         let self_pid = std::process::id();
         let mut target_pids = Vec::new();
         unsafe {
@@ -686,7 +678,7 @@ mod win32_impl {
                                 .position(|&c| c == 0)
                                 .unwrap_or(entry.szExeFile.len());
                             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                            if is_postalpro_process_name(&name) {
+                            if pred(&name) {
                                 target_pids.push(entry.th32ProcessID);
                             }
                         }
@@ -698,7 +690,29 @@ mod win32_impl {
                 let _ = CloseHandle(snap);
             }
         }
+        target_pids
+    }
 
+    fn wait_or_terminate_pids(pids: &[u32], graceful_wait_ms: u32, kill_wait_ms: u32) {
+        for &pid in pids {
+            unsafe {
+                if let Ok(proc_h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
+                {
+                    if WaitForSingleObject(proc_h, graceful_wait_ms).0 != 0 {
+                        let _ = TerminateProcess(proc_h, 0);
+                        let _ = WaitForSingleObject(proc_h, kill_wait_ms);
+                    }
+                    let _ = CloseHandle(proc_h);
+                }
+            }
+        }
+    }
+
+    /// Stops any other running Postal Pro instance (`v0.1.0`, `v0.1.1`, or newer) so a
+    /// freshly downloaded executable from the website can overwrite `%LOCALAPPDATA%\PostalPro\PostalPro.exe`
+    /// and relaunch seamlessly.
+    fn stop_running_postalpro_processes() -> bool {
+        let target_pids = find_other_pids_matching(is_postalpro_process_name);
         if target_pids.is_empty() {
             return false;
         }
@@ -726,23 +740,7 @@ mod win32_impl {
             );
         }
 
-        for pid in &target_pids {
-            unsafe {
-                if let Ok(proc_h) =
-                    OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, *pid)
-                {
-                    // WAIT_OBJECT_0 == 0: give v0.1.2+ up to 800ms to exit gracefully and
-                    // remove its tray icon cleanly; older v0.1.0/v0.1.1 builds ignore unknown
-                    // messages and intercept WM_CLOSE, so terminate them cleanly.
-                    if WaitForSingleObject(proc_h, 800).0 != 0 {
-                        let _ = TerminateProcess(proc_h, 0);
-                        let _ = WaitForSingleObject(proc_h, 2500);
-                    }
-                    let _ = CloseHandle(proc_h);
-                }
-            }
-        }
-
+        wait_or_terminate_pids(&target_pids, 800, 2500);
         log_installer(&format!(
             "stopped {} running PostalPro process(es) for manual upgrade",
             target_pids.len()
@@ -773,39 +771,11 @@ mod win32_impl {
     /// Gracefully closes (and if needed terminates) any running standalone QR Hub or
     /// legacy PostalAnnexQRScanner process so its executable can be deleted cleanly.
     fn stop_redundant_qr_hub_processes() {
-        let self_pid = std::process::id();
-        let mut target_pids = Vec::new();
-        unsafe {
-            if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-                let mut entry: PROCESSENTRY32W = zeroed();
-                entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-                if Process32FirstW(snap, &mut entry).is_ok() {
-                    loop {
-                        if entry.th32ProcessID != self_pid {
-                            let len = entry
-                                .szExeFile
-                                .iter()
-                                .position(|&c| c == 0)
-                                .unwrap_or(entry.szExeFile.len());
-                            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                            if is_redundant_qr_hub_process_name(&name) {
-                                target_pids.push(entry.th32ProcessID);
-                            }
-                        }
-                        if Process32NextW(snap, &mut entry).is_err() {
-                            break;
-                        }
-                    }
-                }
-                let _ = CloseHandle(snap);
-            }
-        }
-
+        let target_pids = find_other_pids_matching(is_redundant_qr_hub_process_name);
         if target_pids.is_empty() {
             return;
         }
 
-        // Ask any top-level windows of those processes to close gracefully first.
         unsafe extern "system" fn close_cb(h: HWND, lp: LPARAM) -> BOOL {
             let pids = &*(lp.0 as *const Vec<u32>);
             let mut pid = 0u32;
@@ -822,33 +792,11 @@ mod win32_impl {
             );
         }
 
-        for pid in target_pids {
-            unsafe {
-                if let Ok(proc_h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
-                {
-                    // WAIT_OBJECT_0 == 0
-                    if WaitForSingleObject(proc_h, 600).0 != 0 {
-                        let _ = TerminateProcess(proc_h, 0);
-                        let _ = WaitForSingleObject(proc_h, 400);
-                    }
-                    let _ = CloseHandle(proc_h);
-                }
-            }
-        }
+        wait_or_terminate_pids(&target_pids, 600, 400);
     }
 
     fn log_installer(msg: &str) {
-        if let Some(dir) = crate::config::config_dir() {
-            let _ = fs::create_dir_all(&dir);
-            if let Ok(mut f) = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("postalpro.log"))
-            {
-                use std::io::Write;
-                let _ = writeln!(f, "installer: {msg}");
-            }
-        }
+        crate::log::append(&format!("installer: {msg}"));
     }
 
     /// Detects and removes any redundant standalone QR Hub (and legacy v2.0.1

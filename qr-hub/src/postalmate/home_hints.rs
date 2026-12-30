@@ -8,27 +8,23 @@
 //! mouse clicks.
 
 use std::cell::RefCell;
-use std::mem::zeroed;
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
-    RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
-    FW_BOLD, FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    CreatePen, CreateSolidBrush, DeleteObject, FillRect, InvalidateRect, RoundRect, SelectObject,
+    SetBkMode, SetTextColor, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL,
+    HDC, HFONT, PS_SOLID, TRANSPARENT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, RegisterClassExW,
-    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, HWND_TOPMOST, LWA_COLORKEY,
-    MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    DefWindowProcW, DestroyWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+    HWND_TOPMOST, LWA_COLORKEY, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
-use crate::wide::to_wide_null;
+use crate::postalmate::gdi_util::{
+    create_overlay_window, create_ui_font, double_buffered_paint, draw_text, rgb,
+};
 
 /// Posted to the worker thread whenever `Ctrl` transitions on the Home Screen so the hint
 /// overlay appears/disappears within ~1ms instead of waiting for the 75ms poll timer.
@@ -350,10 +346,6 @@ fn union_badge_bounds(badges: &[HintBadge]) -> Option<RECT> {
     })
 }
 
-const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
-}
-
 struct HomeHintsRuntime {
     hwnd: HWND,
     visible: bool,
@@ -468,59 +460,34 @@ pub struct HomeHintsWindow {
 
 impl HomeHintsWindow {
     pub fn create() -> Option<Self> {
-        let class_name = to_wide_null("PostalProHomeHintsClass");
-        let title = to_wide_null("Postal Pro Home Shortcuts");
-
         unsafe {
-            let hinst = GetModuleHandleW(None).ok()?;
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(home_hints_wnd_proc),
-                hInstance: hinst.into(),
-                lpszClassName: PCWSTR(class_name.as_ptr()),
-                ..zeroed()
-            };
-            let _ = RegisterClassExW(&wc);
-
-            let hwnd = CreateWindowExW(
+            let hwnd = create_overlay_window(
+                "PostalProHomeHintsClass",
+                "Postal Pro Home Shortcuts",
                 WS_EX_LAYERED
                     | WS_EX_TRANSPARENT
                     | WS_EX_NOACTIVATE
                     | WS_EX_TOOLWINDOW
                     | WS_EX_TOPMOST,
-                PCWSTR(class_name.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                WS_POPUP,
-                0,
-                0,
                 1,
                 1,
                 None,
-                None,
-                hinst,
-                None,
-            )
-            .ok()?;
-
+                Some(home_hints_wnd_proc),
+            )?;
             let _ =
                 SetLayeredWindowAttributes(hwnd, COLORREF(TRANSPARENT_COLOR_KEY), 0, LWA_COLORKEY);
-
-            let font_badge = create_ui_font(-12, FW_BOLD.0 as i32);
-            let font_passive = create_ui_font(-11, FW_NORMAL.0 as i32);
 
             let rt = HomeHintsRuntime {
                 hwnd,
                 visible: false,
                 bounds: RECT::default(),
                 badges: Vec::new(),
-                font_badge,
-                font_passive,
+                font_badge: create_ui_font(-12, FW_BOLD.0 as i32),
+                font_passive: create_ui_font(-11, FW_NORMAL.0 as i32),
             };
-
             HOME_HINTS_RT.with(|cell| {
                 *cell.borrow_mut() = Some(rt);
             });
-
             Some(Self { hwnd })
         }
     }
@@ -544,28 +511,6 @@ impl Drop for HomeHintsWindow {
     }
 }
 
-fn create_ui_font(height: i32, weight: i32) -> HFONT {
-    let face = to_wide_null("Segoe UI");
-    unsafe {
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-            PCWSTR(face.as_ptr()),
-        )
-    }
-}
-
 unsafe extern "system" fn home_hints_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -576,44 +521,22 @@ unsafe extern "system" fn home_hints_wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => LRESULT(HTTRANSPARENT),
         WM_PAINT => {
-            let mut ps: PAINTSTRUCT = zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if !hdc.0.is_null() {
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                let w = (rc.right - rc.left).max(1);
-                let h = (rc.bottom - rc.top).max(1);
-
-                let mem_dc = CreateCompatibleDC(hdc);
-                let bmp = CreateCompatibleBitmap(hdc, w, h);
-                let old_bmp = SelectObject(mem_dc, bmp);
-
+            double_buffered_paint(hwnd, |dc, w, h| {
                 HOME_HINTS_RT.with(|cell| {
                     if let Ok(borrow) = cell.try_borrow() {
                         if let Some(rt) = borrow.as_ref() {
-                            paint_home_hints(mem_dc, w, h, rt);
+                            paint_home_hints(dc, w, h, rt);
                         }
                     }
                 });
-
-                let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-                SelectObject(mem_dc, old_bmp);
-                let _ = DeleteObject(bmp);
-                let _ = DeleteDC(mem_dc);
-            }
-            let _ = EndPaint(hwnd, &ps);
+            });
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-unsafe fn paint_home_hints(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
-    w: i32,
-    h: i32,
-    rt: &HomeHintsRuntime,
-) {
+unsafe fn paint_home_hints(hdc: HDC, w: i32, h: i32, rt: &HomeHintsRuntime) {
     // Fill entire canvas with the LWA_COLORKEY chroma key so only the keycap pills appear.
     let key_brush = CreateSolidBrush(COLORREF(TRANSPARENT_COLOR_KEY));
     let full = RECT {
@@ -684,10 +607,9 @@ unsafe fn paint_home_hints(
             right: right - 2,
             bottom,
         };
-        let mut text_w = to_wide_null(&badge.label);
-        let _ = DrawTextW(
+        draw_text(
             hdc,
-            &mut text_w,
+            &badge.label,
             &mut text_rc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );

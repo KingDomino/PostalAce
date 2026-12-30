@@ -5,33 +5,25 @@
 //! whenever Drop-Off closes, a modal opens, or another application takes focus.
 
 use std::cell::RefCell;
-use std::mem::zeroed;
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HFONT,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    CreatePen, CreateSolidBrush, DeleteObject, Ellipse, FillRect, InvalidateRect, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HDC, HFONT, PS_SOLID, TRANSPARENT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, LoadCursorW,
-    RegisterClassExW, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL,
-    MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DefWindowProcW, DestroyWindow, GetCursorPos, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
-const WM_MOUSELEAVE: u32 = 0x02A3;
-
-use crate::wide::to_wide_null;
+use crate::postalmate::gdi_util::{
+    create_overlay_window, create_ui_font, double_buffered_paint, draw_text, lparam_xy, rgb,
+    set_system_cursor, track_mouse_leave, WM_MOUSELEAVE,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudAction {
@@ -101,10 +93,6 @@ struct HudRuntime {
 
 thread_local! {
     static HUD_RT: RefCell<Option<HudRuntime>> = const { RefCell::new(None) };
-}
-
-fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
 pub fn hide_hud() {
@@ -224,87 +212,52 @@ pub struct HudWindow {
 
 impl HudWindow {
     pub fn create() -> Option<Self> {
-        let class_name = to_wide_null("PostalProDropOffHudClass");
-        let title = to_wide_null("Postal Pro Drop-Off HUD");
-
-        unsafe {
-            let hinst = GetModuleHandleW(None).ok()?;
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(hud_wnd_proc),
-                hInstance: hinst.into(),
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                lpszClassName: PCWSTR(class_name.as_ptr()),
-                ..zeroed()
-            };
-            let _ = RegisterClassExW(&wc);
-
-            let hwnd = CreateWindowExW(
+        let hwnd = unsafe {
+            create_overlay_window(
+                "PostalProDropOffHudClass",
+                "Postal Pro Drop-Off HUD",
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                PCWSTR(class_name.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                WS_POPUP,
-                0,
-                0,
                 768,
                 86,
-                None,
-                None,
-                hinst,
-                None,
-            )
-            .ok()?;
+                Some(IDC_ARROW),
+                Some(hud_wnd_proc),
+            )?
+        };
 
-            let font_title = create_ui_font(-12, FW_BOLD.0 as i32);
-            let font_key = create_ui_font(-10, FW_NORMAL.0 as i32);
-            let font_compact = create_ui_font(-11, FW_SEMIBOLD.0 as i32);
-            let font_status = create_ui_font(-11, FW_NORMAL.0 as i32);
+        let mut rt = HudRuntime {
+            hwnd,
+            visible: false,
+            bounds: RECT {
+                left: 0,
+                top: 0,
+                right: 768,
+                bottom: 86,
+            },
+            state: HudState::default(),
+            buttons: Vec::new(),
+            hovered_idx: None,
+            pressed_idx: None,
+            tracking_mouse: false,
+            dragging: false,
+            drag_last_pt: POINT::default(),
+            pending_actions: Vec::new(),
+            pending_drag_delta: (0, 0),
+            font_title: create_ui_font(-12, FW_BOLD.0 as i32),
+            font_key: create_ui_font(-10, FW_NORMAL.0 as i32),
+            font_compact: create_ui_font(-11, FW_SEMIBOLD.0 as i32),
+            font_status: create_ui_font(-11, FW_NORMAL.0 as i32),
+        };
+        rebuild_buttons(&mut rt, 768, 86);
 
-            let mut rt = HudRuntime {
-                hwnd,
-                visible: false,
-                bounds: RECT {
-                    left: 0,
-                    top: 0,
-                    right: 768,
-                    bottom: 86,
-                },
-                state: HudState::default(),
-                buttons: Vec::new(),
-                hovered_idx: None,
-                pressed_idx: None,
-                tracking_mouse: false,
-                dragging: false,
-                drag_last_pt: POINT::default(),
-                pending_actions: Vec::new(),
-                pending_drag_delta: (0, 0),
-                font_title,
-                font_key,
-                font_compact,
-                font_status,
-            };
-            rebuild_buttons(&mut rt, 768, 86);
+        HUD_RT.with(|cell| {
+            *cell.borrow_mut() = Some(rt);
+        });
 
-            HUD_RT.with(|cell| {
-                *cell.borrow_mut() = Some(rt);
-            });
-
-            Some(Self { hwnd })
-        }
+        Some(Self { hwnd })
     }
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
-    }
-
-    #[allow(dead_code)]
-    pub fn hide(&self) {
-        hide_hud();
-    }
-
-    #[allow(dead_code)]
-    pub fn update(&self, x: i32, y: i32, w: i32, h: i32, new_state: HudState) {
-        update_hud(x, y, w, h, new_state);
     }
 
     pub fn take_events(&self) -> (Vec<HudAction>, (i32, i32)) {
@@ -335,28 +288,6 @@ impl Drop for HudWindow {
                 let _ = DeleteObject(rt.font_status);
             }
         }
-    }
-}
-
-fn create_ui_font(height: i32, weight: i32) -> HFONT {
-    let face = to_wide_null("Segoe UI");
-    unsafe {
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-            PCWSTR(face.as_ptr()),
-        )
     }
 }
 
@@ -554,14 +485,11 @@ unsafe extern "system" fn hud_wnd_proc(
                     IDC_ARROW
                 }
             });
-            if let Ok(cur) = LoadCursorW(None, cursor_id) {
-                windows::Win32::UI::WindowsAndMessaging::SetCursor(cur);
-            }
+            set_system_cursor(cursor_id);
             LRESULT(1)
         }
         WM_MOUSEMOVE => {
-            let lx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (lx, ly) = lparam_xy(lparam);
             let mut move_pos: Option<(i32, i32, i32, i32)> = None;
             let mut need_invalidate = false;
             HUD_RT.with(|cell| {
@@ -595,13 +523,7 @@ unsafe extern "system" fn hud_wnd_proc(
                     return;
                 }
                 if !rt.tracking_mouse {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut tme);
+                    track_mouse_leave(hwnd);
                     rt.tracking_mouse = true;
                 }
                 let hit = hit_test_button(rt, lx, ly);
@@ -638,8 +560,7 @@ unsafe extern "system" fn hud_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let lx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (lx, ly) = lparam_xy(lparam);
             let mut start_capture = false;
             let mut need_invalidate = false;
             HUD_RT.with(|cell| {
@@ -667,8 +588,7 @@ unsafe extern "system" fn hud_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let lx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (lx, ly) = lparam_xy(lparam);
             let mut release_cap = false;
             let mut need_invalidate = false;
             HUD_RT.with(|cell| {
@@ -702,40 +622,22 @@ unsafe extern "system" fn hud_wnd_proc(
             LRESULT(0)
         }
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            let w = rc.right - rc.left;
-            let h = rc.bottom - rc.top;
-
-            if w > 0 && h > 0 {
-                let mem_dc = CreateCompatibleDC(hdc);
-                let bmp = CreateCompatibleBitmap(hdc, w, h);
-                let old_bmp = SelectObject(mem_dc, bmp);
-
+            double_buffered_paint(hwnd, |dc, w, h| {
                 HUD_RT.with(|cell| {
                     if let Ok(borrow) = cell.try_borrow() {
                         if let Some(rt) = borrow.as_ref() {
-                            paint_hud(mem_dc, rt, w, h);
+                            paint_hud(dc, rt, w, h);
                         }
                     }
                 });
-
-                let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-                SelectObject(mem_dc, old_bmp);
-                let _ = DeleteObject(bmp);
-                let _ = DeleteDC(mem_dc);
-            }
-
-            let _ = EndPaint(hwnd, &ps);
+            });
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-unsafe fn paint_hud(dc: windows::Win32::Graphics::Gdi::HDC, rt: &HudRuntime, w: i32, h: i32) {
+unsafe fn paint_hud(dc: HDC, rt: &HudRuntime, w: i32, h: i32) {
     // Background
     let bg_brush = CreateSolidBrush(COLORREF(rgb(20, 24, 33)));
     let full = RECT {
@@ -820,11 +722,9 @@ unsafe fn paint_hud(dc: windows::Win32::Graphics::Gdi::HDC, rt: &HudRuntime, w: 
                 },
             );
             let mut r = btn.rect;
-            let mut wide = to_wide_null(&btn.title);
-            let n = wide.len().saturating_sub(1);
-            let _ = DrawTextW(
+            draw_text(
                 dc,
-                &mut wide[..n],
+                &btn.title,
                 &mut r,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
@@ -846,11 +746,9 @@ unsafe fn paint_hud(dc: windows::Win32::Graphics::Gdi::HDC, rt: &HudRuntime, w: 
                     text_disabled
                 },
             );
-            let mut title_w = to_wide_null(&btn.title);
-            let title_n = title_w.len().saturating_sub(1);
-            let _ = DrawTextW(
+            draw_text(
                 dc,
-                &mut title_w[..title_n],
+                &btn.title,
                 &mut top_r,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
@@ -864,11 +762,9 @@ unsafe fn paint_hud(dc: windows::Win32::Graphics::Gdi::HDC, rt: &HudRuntime, w: 
                 };
                 SelectObject(dc, rt.font_key);
                 SetTextColor(dc, if btn.enabled { text_sub } else { text_disabled });
-                let mut key_w = to_wide_null(&btn.shortcut);
-                let key_n = key_w.len().saturating_sub(1);
-                let _ = DrawTextW(
+                draw_text(
                     dc,
-                    &mut key_w[..key_n],
+                    &btn.shortcut,
                     &mut bot_r,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
@@ -898,11 +794,9 @@ unsafe fn paint_hud(dc: windows::Win32::Graphics::Gdi::HDC, rt: &HudRuntime, w: 
                     COLORREF(rgb(148, 163, 184))
                 },
             );
-            let mut st_w = to_wide_null(&rt.state.status_text);
-            let st_n = st_w.len().saturating_sub(1);
-            let _ = DrawTextW(
+            draw_text(
                 dc,
-                &mut st_w[..st_n],
+                &rt.state.status_text,
                 &mut sr,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );

@@ -10,6 +10,8 @@ mod bridge;
 #[cfg(windows)]
 mod cashmate;
 #[cfg(windows)]
+mod gdi_util;
+#[cfg(windows)]
 mod home_hints;
 #[cfg(windows)]
 mod hud;
@@ -25,6 +27,8 @@ mod settings_btn;
 mod tray;
 #[cfg(windows)]
 mod update_banner;
+#[cfg(windows)]
+mod win32_util;
 #[cfg(windows)]
 mod worker;
 
@@ -94,7 +98,6 @@ pub struct PostalMateStatus {
 #[derive(Debug, Clone)]
 pub enum PostalMateCommand {
     UpdateConfig(PostalMateConfig),
-    RegisterMainWindow(isize),
     InjectTracking {
         text: String,
         set_carrier_ups: bool,
@@ -126,10 +129,6 @@ pub enum PostalMateEvent {
     OpenPostalMateSettings,
     /// User chose **Check for Updates** from the system tray menu.
     CheckForUpdates,
-    /// Periodic quiet background update check triggered from the always-running Win32 timer.
-    BackgroundUpdateCheck,
-    /// User clicked the green **Update Available** banner inside PostalMate.
-    InstallUpdateFromBanner,
     /// User chose **Exit Postal Pro** from the system tray menu.
     ExitRequested,
     /// An unambiguous return QR (`AFNLFBF|`, `AFNLF|`, `HR|`, `UNPK-`) was scanned

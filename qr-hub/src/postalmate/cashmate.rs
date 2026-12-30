@@ -6,22 +6,17 @@
 //! `Ctrl+M`, and `Ctrl+Enter` (with hold-`Ctrl` shortcut badge preview) without interfering
 //! with CashMate modal dialogs, tender screens, or text entry.
 
-use std::mem::{size_of, zeroed};
-
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetForegroundWindow, GetParent, GetWindow, GetWindowLongW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    GWL_EXSTYLE, GW_CHILD, GW_HWNDNEXT, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    GetForegroundWindow, GetParent, GetWindow, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindow, IsWindowVisible, GW_CHILD, GW_HWNDNEXT,
 };
 
-use crate::postalmate::bridge::{get_class_name, get_window_rect, get_window_text_safe, hwnd};
-
-const BM_CLICK: u32 = 0x00F5;
+use crate::postalmate::win32_util::{
+    click_button_hwnd, enum_child_windows, enum_process_top_windows, find_pids_by_exe_name,
+    get_class_name, get_window_rect, get_window_text_safe, has_blocking_modal_over, hwnd,
+};
 
 /// Keyboard shortcut actions supported on CashMate's main POS Register (`TFormMainRegister`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +124,7 @@ impl CashMateBridge {
     /// Discovers running `Cashmate.exe`, its `TFormMainRegister` window, and the
     /// `Ship`, `Mailbox`, and `Total` footer buttons.
     pub fn refresh(&mut self) -> CashMateControls {
-        let pids = find_all_cashmate_pids();
+        let pids = find_pids_by_exe_name("Cashmate.exe");
         if pids.is_empty() {
             if self.current.process_id != 0 {
                 self.reset();
@@ -167,13 +162,10 @@ impl CashMateBridge {
 
     pub fn is_cashmate_foreground(&self, overlay_hwnds: &[HWND]) -> bool {
         let fg = unsafe { GetForegroundWindow() };
-        if fg.0.is_null() {
+        if fg.0.is_null() || self.current.process_id == 0 {
             return false;
         }
         if overlay_hwnds.iter().any(|&h| !h.0.is_null() && fg == h) {
-            return false;
-        }
-        if self.current.process_id == 0 {
             return false;
         }
         let mut fg_pid = 0u32;
@@ -184,31 +176,13 @@ impl CashMateBridge {
     }
 
     pub fn has_open_modal_over_register(&self) -> bool {
-        if !self.current.is_register_open() {
-            return false;
-        }
-        let reg = hwnd(self.current.register_window);
-        if unsafe { !IsWindowEnabled(reg).as_bool() } {
-            return true;
-        }
-        for h in enum_process_top_windows(self.current.process_id, true) {
-            let raw = h.0 as isize;
-            if raw == self.current.register_window {
-                break;
-            }
-            if unsafe { !IsWindowEnabled(h).as_bool() } {
-                continue;
-            }
-            if is_non_modal_overlay_window(h) {
-                continue;
-            }
-            let cls = get_class_name(h);
-            if is_ignored_cashmate_aux_class(&cls) {
-                continue;
-            }
-            return true;
-        }
-        false
+        self.current.is_register_open()
+            && has_blocking_modal_over(
+                self.current.process_id,
+                self.current.register_window,
+                &[],
+                is_ignored_cashmate_aux_class,
+            )
     }
 
     /// Clicks the footer `TBitBtn` for `action` via `BM_CLICK` (without moving the cursor).
@@ -217,19 +191,7 @@ impl CashMateBridge {
             return false;
         }
         let btn_raw = self.current.button_hwnd(action);
-        if btn_raw == 0 {
-            return false;
-        }
-        let btn = hwnd(btn_raw);
-        if unsafe {
-            !IsWindow(btn).as_bool()
-                || !IsWindowVisible(btn).as_bool()
-                || !IsWindowEnabled(btn).as_bool()
-        } {
-            return false;
-        }
-        let _ = unsafe { PostMessageW(btn, BM_CLICK, WPARAM(0), LPARAM(0)) };
-        true
+        btn_raw != 0 && click_button_hwnd(hwnd(btn_raw))
     }
 
     /// Returns `(key_label, screen_rect)` pairs for all currently active, clickable CashMate
@@ -332,40 +294,6 @@ fn is_ignored_cashmate_aux_class(cls: &str) -> bool {
     )
 }
 
-fn is_non_modal_overlay_window(h: HWND) -> bool {
-    let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
-    (ex & WS_EX_NOACTIVATE.0) != 0 || (ex & WS_EX_TRANSPARENT.0) != 0
-}
-
-fn find_all_cashmate_pids() -> Vec<u32> {
-    let mut pids = Vec::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return pids;
-        };
-        let mut entry: PROCESSENTRY32W = zeroed();
-        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut entry).is_ok() {
-            loop {
-                let len = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if name.eq_ignore_ascii_case("Cashmate.exe") {
-                    pids.push(entry.th32ProcessID);
-                }
-                if Process32NextW(snap, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-    }
-    pids
-}
-
 fn select_active_cashmate_pid(pids: &[u32]) -> u32 {
     if pids.len() == 1 {
         return pids[0];
@@ -378,52 +306,6 @@ fn select_active_cashmate_pid(pids: &[u32]) -> u32 {
         }
     }
     pids[0]
-}
-
-fn enum_process_top_windows(target_pid: u32, visible_only: bool) -> Vec<HWND> {
-    struct Ctx {
-        pid: u32,
-        visible_only: bool,
-        out: Vec<HWND>,
-    }
-    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-        let ctx = &mut *(lp.0 as *mut Ctx);
-        if ctx.visible_only && !IsWindowVisible(h).as_bool() {
-            return BOOL(1);
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid == ctx.pid {
-            ctx.out.push(h);
-        }
-        BOOL(1)
-    }
-    let mut ctx = Ctx {
-        pid: target_pid,
-        visible_only,
-        out: Vec::new(),
-    };
-    unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM((&mut ctx as *mut Ctx) as isize));
-    }
-    ctx.out
-}
-
-fn enum_child_windows(parent: HWND) -> Vec<HWND> {
-    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-        let out = &mut *(lp.0 as *mut Vec<HWND>);
-        out.push(h);
-        BOOL(1)
-    }
-    let mut out = Vec::new();
-    unsafe {
-        let _ = EnumChildWindows(
-            parent,
-            Some(cb),
-            LPARAM((&mut out as *mut Vec<HWND>) as isize),
-        );
-    }
-    out
 }
 
 #[cfg(test)]

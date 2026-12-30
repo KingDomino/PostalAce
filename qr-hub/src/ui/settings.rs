@@ -103,43 +103,18 @@ pub(super) fn show_standalone(app: &mut ScannerApp, ctx: &egui::Context, now: In
                 .id_salt(("standalone_settings_scroll", app.settings_tab as u8))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-
-                    match app.settings_tab {
-                        SettingsTab::PostalMate => {
-                            postalmate_section(app, ui, &mut config_changed_discrete);
-                        }
-                        SettingsTab::QrPrinter => {
-                            printer_section(app, ui, &mut config_changed_discrete);
-                            ui.add(egui::Separator::default().spacing(12.0));
-                            calibration_section(
-                                app,
-                                ui,
-                                &mut config_changed_discrete,
-                                &mut config_changed_continuous,
-                            );
-                        }
-                        SettingsTab::Updates => {
-                            updates_section(
-                                app,
-                                ui,
-                                &mut config_changed_discrete,
-                                &mut config_changed_continuous,
-                                &mut open_whats_new,
-                            );
-                        }
-                    }
+                    render_settings_tab_content(
+                        app,
+                        ui,
+                        &mut config_changed_discrete,
+                        &mut config_changed_continuous,
+                        &mut open_whats_new,
+                    );
                     ui.add_space(6.0);
                 });
         });
 
-    if config_changed_discrete {
-        app.config_dirty_at = Some(now);
-        app.save_config_now();
-    } else if config_changed_continuous {
-        app.config_dirty_at = Some(now);
-    }
+    apply_config_changes(app, now, config_changed_discrete, config_changed_continuous);
 
     if open_whats_new {
         app.open_whats_new();
@@ -167,7 +142,6 @@ pub(super) fn show(app: &mut ScannerApp, ctx: &egui::Context, now: Instant) {
             ui.set_width(MODAL_WIDTH - 40.0);
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 
-            // Header bar
             ui.horizontal(|ui| {
                 ui.add(label("Postal Pro Settings", font_bold(18.0), NAVY));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -180,9 +154,7 @@ pub(super) fn show(app: &mut ScannerApp, ctx: &egui::Context, now: Instant) {
                 });
             });
 
-            // Clean segmented tab bar
             settings_tab_bar(ui, &mut app.settings_tab);
-
             ui.add(egui::Separator::default().spacing(6.0));
 
             ScrollArea::vertical()
@@ -190,40 +162,18 @@ pub(super) fn show(app: &mut ScannerApp, ctx: &egui::Context, now: Instant) {
                 .max_height(max_body_height)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-
-                    match app.settings_tab {
-                        SettingsTab::PostalMate => {
-                            postalmate_section(app, ui, &mut config_changed_discrete);
-                        }
-                        SettingsTab::QrPrinter => {
-                            printer_section(app, ui, &mut config_changed_discrete);
-                            ui.add(egui::Separator::default().spacing(12.0));
-                            calibration_section(
-                                app,
-                                ui,
-                                &mut config_changed_discrete,
-                                &mut config_changed_continuous,
-                            );
-                        }
-                        SettingsTab::Updates => {
-                            updates_section(
-                                app,
-                                ui,
-                                &mut config_changed_discrete,
-                                &mut config_changed_continuous,
-                                &mut open_whats_new,
-                            );
-                        }
-                    }
-
+                    render_settings_tab_content(
+                        app,
+                        ui,
+                        &mut config_changed_discrete,
+                        &mut config_changed_continuous,
+                        &mut open_whats_new,
+                    );
                     ui.add_space(4.0);
                 });
 
             ui.add(egui::Separator::default().spacing(8.0));
 
-            // Footer bar
             ui.horizontal(|ui| {
                 if let Some(err) = &app.config_error {
                     ui.add(
@@ -254,18 +204,58 @@ pub(super) fn show(app: &mut ScannerApp, ctx: &egui::Context, now: Instant) {
             });
         });
 
-    if config_changed_discrete {
-        app.config_dirty_at = Some(now);
-        app.save_config_now();
-    } else if config_changed_continuous {
-        app.config_dirty_at = Some(now);
-    }
+    apply_config_changes(app, now, config_changed_discrete, config_changed_continuous);
 
     if open_whats_new {
         app.close_settings();
         app.open_whats_new();
     } else if should_close || modal_response.should_close() {
         app.close_settings();
+    }
+}
+
+fn render_settings_tab_content(
+    app: &mut ScannerApp,
+    ui: &mut Ui,
+    changed_discrete: &mut bool,
+    changed_continuous: &mut bool,
+    open_whats_new: &mut bool,
+) {
+    ui.set_width(ui.available_width());
+    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+
+    match app.settings_tab {
+        SettingsTab::PostalMate => {
+            postalmate_section(app, ui, changed_discrete);
+        }
+        SettingsTab::QrPrinter => {
+            printer_section(app, ui, changed_discrete);
+            ui.add(egui::Separator::default().spacing(12.0));
+            calibration_section(app, ui, changed_discrete, changed_continuous);
+        }
+        SettingsTab::Updates => {
+            updates_section(
+                app,
+                ui,
+                changed_discrete,
+                changed_continuous,
+                open_whats_new,
+            );
+        }
+    }
+}
+
+fn apply_config_changes(
+    app: &mut ScannerApp,
+    now: Instant,
+    changed_discrete: bool,
+    changed_continuous: bool,
+) {
+    if changed_discrete {
+        app.config_dirty_at = Some(now);
+        app.save_config_now();
+    } else if changed_continuous {
+        app.config_dirty_at = Some(now);
     }
 }
 

@@ -661,10 +661,15 @@ impl ScannerApp {
                 self.scan_buffer.clear();
             }
             PostalMateEvent::OpenSettings | PostalMateEvent::OpenPostalMateSettings => {
+                let was_hidden = self.window_view == WindowView::Hidden;
                 self.return_to_tray_after_settings = true;
                 self.settings_tab = settings::SettingsTab::PostalMate;
                 self.show_channel_picker = None;
-                self.whats_new_open = false;
+                // Preserve a pending post-update "What's New?" modal the first time Settings
+                // is opened from the tray so release notes are not silently lost.
+                if !was_hidden {
+                    self.whats_new_open = false;
+                }
                 self.manual_input_open = false;
                 self.settings_open = false;
                 self.scan_buffer.clear();
@@ -685,13 +690,6 @@ impl ScannerApp {
                 self.check_for_updates();
                 self.window_view = WindowView::Settings;
                 self.focus_egui_viewport(ctx);
-            }
-            PostalMateEvent::BackgroundUpdateCheck => {
-                self.sync_updater_settings();
-                self.updater.check_background();
-            }
-            PostalMateEvent::InstallUpdateFromBanner => {
-                self.start_update_install();
             }
             PostalMateEvent::ExitRequested => {
                 self.allow_exit.store(true, Ordering::SeqCst);
@@ -835,8 +833,11 @@ impl ScannerApp {
                         && self.config.postalmate.enabled
                         && self.config.postalmate.auto_inject_dropoff
                     {
-                        let stay_in_qr_hub = !self.from_postalmate_stream_intercept
-                            || !self.config.postalmate.return_focus_after_scan;
+                        let stay_in_qr_hub = should_stay_in_qr_hub(
+                            self.window_view == WindowView::QrHub,
+                            self.from_postalmate_stream_intercept,
+                            self.config.postalmate.return_focus_after_scan,
+                        );
                         self.from_postalmate_stream_intercept = false;
                         self.summoned_from_postalmate = false;
                         let set_carrier_ups = self.config.postalmate.auto_set_ups_carrier
@@ -1965,6 +1966,14 @@ fn normalize_manual_input(raw: &str) -> Option<String> {
     }
 }
 
+fn should_stay_in_qr_hub(
+    qr_hub_visible: bool,
+    from_stream_intercept: bool,
+    return_focus_after_scan: bool,
+) -> bool {
+    qr_hub_visible && !from_stream_intercept && !return_focus_after_scan
+}
+
 fn should_auto_open_whats_new(
     just_updated: bool,
     had_existing_config: bool,
@@ -2513,5 +2522,18 @@ mod tests {
             normalize_manual_input("  AMZN|123 456  "),
             Some("  AMZN|123 456  ".to_string())
         );
+    }
+
+    #[test]
+    fn stay_in_qr_hub_respects_visibility_intercept_and_return_focus_setting() {
+        // Hidden background stream-intercept inside PostalMate -> NEVER pop open QR Hub
+        assert!(!should_stay_in_qr_hub(false, true, false));
+        assert!(!should_stay_in_qr_hub(false, true, true));
+        // Visible only for a stream-intercepted prompt -> return smoothly to PostalMate
+        assert!(!should_stay_in_qr_hub(true, true, false));
+        // Summoned via F3 with default return_focus_after_scan=false -> stay in QR Hub
+        assert!(should_stay_in_qr_hub(true, false, false));
+        // Summoned via F3 with return_focus_after_scan=true -> return to Drop-Off
+        assert!(!should_stay_in_qr_hub(true, false, true));
     }
 }

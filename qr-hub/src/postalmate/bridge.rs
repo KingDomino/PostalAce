@@ -1,59 +1,49 @@
 //! Pure Win32 PostalMate (`PM_Win.exe`) bridge: resilient multi-PID discovery,
-//! timeout-safe cross-process window inspection (never stalls hook threads during
-//! PostalMate close/reopen), direct tracking/RMA injection, seamless return-QR
-//! interception, `F4` carrier dropdown opener, and verified `TFormPMReceiptPrintConfirm`
-//! (`Receipt Options`) auto-skip.
+//! timeout-safe cross-process window inspection, direct tracking/RMA injection,
+//! zero-cursor-first carrier dropdown & auto-UPS switching, verified dialog dismissal,
+//! and verified `TFormPMReceiptPrintConfirm` (`Receipt Options`) auto-skip.
 
 use std::collections::HashSet;
 use std::mem::{size_of, zeroed};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    ReleaseDC, ScreenToClient, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Descendants};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, IsWindowEnabled, SendInput, SetFocus,
-    ToUnicodeEx, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VIRTUAL_KEY, VK_CAPITAL,
-    VK_DOWN, VK_MENU, VK_NUMLOCK, VK_RETURN, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, IsWindowEnabled, SetFocus, ToUnicodeEx,
+    VK_CAPITAL, VK_DOWN, VK_NUMLOCK, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW,
-    GetCursorPos, GetDlgCtrlID, GetForegroundWindow, GetGUIThreadInfo, GetMenu, GetParent,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW, SetCursorPos,
+    AllowSetForegroundWindow, BringWindowToTop, GetDlgCtrlID, GetForegroundWindow,
+    GetGUIThreadInfo, GetMenu, GetParent, GetWindowLongW, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW,
     SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    WindowFromPoint, GUITHREADINFO, GWL_EXSTYLE, SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_GETWORKAREA,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_COMMAND, WM_GETTEXT, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_SETTEXT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    GUITHREADINFO, GWL_EXSTYLE, SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_GETWORKAREA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_COMMAND, WM_SETTEXT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use crate::config::PostalMateConfig;
 use crate::postalmate::should_auto_intercept_in_postalmate;
+use crate::postalmate::win32_util::{
+    click_button_hwnd, client_click_hwnd, enum_child_windows, enum_process_top_windows,
+    find_pids_by_exe_name, get_class_name, get_client_rect, get_window_rect, get_window_text_local,
+    get_window_text_safe, has_blocking_modal_over, hwnd, is_checkbox_checked_safe,
+    is_pid_foreground, normalize_caption, send_msg_timeout, send_tagged_alt_down, send_tagged_key,
+    verified_hardware_click, ComGuard,
+};
 use crate::wide::to_wide_null;
 
-pub const SYNTHETIC_TAG: usize = 0x5050_524F; // "PPRO"
-
-const BM_GETCHECK: u32 = 0x00F0;
-const BM_CLICK: u32 = 0x00F5;
-const BST_CHECKED: usize = 1;
 const EM_SETSEL: u32 = 0x00B1;
 const WM_CLEAR: u32 = 0x0303;
 const EN_CHANGE: usize = 0x0300;
@@ -63,8 +53,6 @@ const LB_GETCOUNT: u32 = 0x018B;
 const LB_GETTOPINDEX: u32 = 0x018E;
 const LB_GETITEMHEIGHT: u32 = 0x01A1;
 const LBN_SELCHANGE: usize = 1;
-const MK_LBUTTON: usize = 0x0001;
-const CROSS_PROC_TIMEOUT_MS: u32 = 50;
 
 /// Snapshot of PostalMate's Home Screen left sidebar `TListBox` tab selector.
 #[derive(Debug, Clone, Copy)]
@@ -144,6 +132,7 @@ pub struct PostalMateBridge {
     ship_to_entered_at: Option<Instant>,
     ship_to_checked_for_visit: bool,
     dropdown_busy: Arc<AtomicBool>,
+    home_tab_gen: Arc<AtomicU64>,
 }
 
 impl PostalMateBridge {
@@ -157,6 +146,7 @@ impl PostalMateBridge {
             ship_to_entered_at: None,
             ship_to_checked_for_visit: false,
             dropdown_busy: Arc::new(AtomicBool::new(false)),
+            home_tab_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -173,7 +163,7 @@ impl PostalMateBridge {
     }
 
     pub fn refresh(&mut self) -> DropOffControls {
-        let pids = find_all_postalmate_pids();
+        let pids = find_pids_by_exe_name("PM_Win.exe");
         if pids.is_empty() {
             if self.current.process_id != 0 {
                 self.reset_for_restart();
@@ -181,8 +171,6 @@ impl PostalMateBridge {
             return self.current.clone();
         }
 
-        // Choose the active PM_Win.exe PID that actually owns live PostalMate forms
-        // (avoids latching onto an exiting/zombie PM_Win.exe during restart).
         let pid = select_active_postalmate_pid(&pids);
         if self.current.process_id != 0 && self.current.process_id != pid {
             self.reset_for_restart();
@@ -198,17 +186,18 @@ impl PostalMateBridge {
                 continue;
             }
             let cls = get_class_name(h);
-            if cls == "TFormDropOff" && unsafe { IsWindowVisible(h).as_bool() } {
+            let visible = unsafe { IsWindowVisible(h).as_bool() };
+            if cls == "TFormDropOff" && visible {
                 c.dropoff_window = h.0 as isize;
             } else if cls == "TFormMainShip" {
                 c.main_ship_window = h.0 as isize;
-                c.is_main_ship_visible = unsafe { IsWindowVisible(h).as_bool() };
+                c.is_main_ship_visible = visible;
             } else {
-                if cls == "TFormShipToFindMain" && unsafe { IsWindowVisible(h).as_bool() } {
+                if cls == "TFormShipToFindMain" && visible {
                     c.ship_to_window = h.0 as isize;
                 }
                 if c.active_ship_window == 0
-                    && unsafe { IsWindowVisible(h).as_bool() }
+                    && visible
                     && cls.starts_with("TForm")
                     && !is_ignored_auxiliary_class(&cls)
                     && unsafe { !GetMenu(h).0.is_null() }
@@ -234,8 +223,13 @@ impl PostalMateBridge {
             populate_active_ship_chrome(&mut c);
         }
 
-        self.dismissed_dialogs
-            .retain(|&raw| unsafe { IsWindow(hwnd(raw)).as_bool() });
+        // Retain dismissed dialogs only while STILL visible — Delphi reuses form HWNDs
+        // (hiding instead of destroying), so clearing once hidden keeps auto-skip working
+        // across every transaction in the same session.
+        self.dismissed_dialogs.retain(|&raw| {
+            let h = hwnd(raw);
+            unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() }
+        });
         self.current = c.clone();
         c
     }
@@ -248,104 +242,40 @@ impl PostalMateBridge {
         if overlay_hwnds.iter().any(|&h| !h.0.is_null() && fg == h) {
             return true;
         }
-        if self.current.process_id == 0 {
-            return false;
-        }
-        let mut fg_pid = 0u32;
-        unsafe {
-            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-        }
-        fg_pid == self.current.process_id
+        is_pid_foreground(self.current.process_id)
     }
 
     pub fn has_open_modal_over_main_ship(&self) -> bool {
-        if !self.current.is_main_ship_visible || self.current.main_ship_window == 0 {
-            return false;
-        }
-        let main = hwnd(self.current.main_ship_window);
-        if unsafe { !IsWindowEnabled(main).as_bool() } {
-            return true;
-        }
-        for h in enum_process_top_windows(self.current.process_id, true) {
-            let raw = h.0 as isize;
-            if raw == self.current.main_ship_window {
-                break;
-            }
-            if unsafe { !IsWindowEnabled(h).as_bool() } {
-                continue;
-            }
-            if is_non_modal_overlay_window(h) {
-                continue;
-            }
-            let cls = get_class_name(h);
-            if is_ignored_auxiliary_class(&cls) {
-                continue;
-            }
-            return true;
-        }
-        false
+        self.current.is_main_ship_visible
+            && has_blocking_modal_over(
+                self.current.process_id,
+                self.current.main_ship_window,
+                &[],
+                is_ignored_auxiliary_class,
+            )
     }
 
     pub fn has_open_modal_over_dropoff(&self) -> bool {
-        if !self.current.is_dropoff_open() {
-            return false;
-        }
-        if unsafe { !IsWindowEnabled(hwnd(self.current.dropoff_window)).as_bool() } {
-            return true;
-        }
-        // EnumWindows walks top-to-bottom in Z-order; anything below dropoff_window is behind it
-        // (for example, TFormRateComparison when Drop-Off was opened mid-shipment).
-        for h in enum_process_top_windows(self.current.process_id, true) {
-            let raw = h.0 as isize;
-            if raw == self.current.dropoff_window {
-                break;
-            }
-            if raw == self.current.main_ship_window || raw == self.current.active_ship_window {
-                continue;
-            }
-            if unsafe { !IsWindowEnabled(h).as_bool() } {
-                continue;
-            }
-            if is_non_modal_overlay_window(h) {
-                continue;
-            }
-            let cls = get_class_name(h);
-            if is_ignored_auxiliary_class(&cls) {
-                continue;
-            }
-            return true;
-        }
-        false
+        self.current.is_dropoff_open()
+            && has_blocking_modal_over(
+                self.current.process_id,
+                self.current.dropoff_window,
+                &[
+                    self.current.main_ship_window,
+                    self.current.active_ship_window,
+                ],
+                is_ignored_auxiliary_class,
+            )
     }
 
     pub fn has_open_modal_over_shipping_screen(&self) -> bool {
-        if !self.current.is_shipping_screen_open() {
-            return false;
-        }
-        if unsafe { !IsWindowEnabled(hwnd(self.current.active_ship_window)).as_bool() } {
-            return true;
-        }
-        for h in enum_process_top_windows(self.current.process_id, true) {
-            let raw = h.0 as isize;
-            if raw == self.current.active_ship_window {
-                break;
-            }
-            if raw == self.current.main_ship_window {
-                continue;
-            }
-            if unsafe { !IsWindowEnabled(h).as_bool() } {
-                continue;
-            }
-            if is_non_modal_overlay_window(h) {
-                continue;
-            }
-            let cls = get_class_name(h);
-            if is_ignored_auxiliary_class(&cls) {
-                continue;
-            }
-            return true;
-        }
-        false
+        self.current.is_shipping_screen_open()
+            && has_blocking_modal_over(
+                self.current.process_id,
+                self.current.active_ship_window,
+                &[self.current.main_ship_window],
+                is_ignored_auxiliary_class,
+            )
     }
 
     /// Returns `true` if PostalMate's Drop-Off `TrackingEdit` currently has keyboard focus.
@@ -360,8 +290,7 @@ impl PostalMateBridge {
         get_focused_child_in_window(drop_hwnd).0 as isize == self.current.tracking_edit
     }
 
-    /// Asynchronously clears PostalMate's `TrackingEdit` (safe to call from `WH_KEYBOARD_LL`
-    /// without blocking on `SendMessageW`).
+    /// Asynchronously clears PostalMate's `TrackingEdit` (safe to call from `WH_KEYBOARD_LL`).
     pub fn clear_tracking_edit_async(&self) {
         if self.current.tracking_edit == 0 {
             return;
@@ -375,52 +304,28 @@ impl PostalMateBridge {
 
     /// Checks if PostalMate's `TrackingEdit` currently has keyboard focus and contains an
     /// unambiguous return QR code (`AFNLFBF|`, `AFNLF|`, `HR|`, `UNPK-`). If so, clears
-    /// `TrackingEdit` immediately and returns the raw scanned payload for QR Hub to handle.
+    /// `TrackingEdit` asynchronously and returns the raw scanned payload.
     pub fn try_intercept_tracking_enter(&self) -> Option<String> {
-        if !self.current.is_dropoff_open() || self.current.tracking_edit == 0 {
+        if !self.is_tracking_edit_focused() {
             return None;
         }
-        let drop_hwnd = hwnd(self.current.dropoff_window);
-        if unsafe { !IsWindowEnabled(drop_hwnd).as_bool() } {
-            return None;
-        }
-
-        let focused = get_focused_child_in_window(drop_hwnd);
-        if focused.0 as isize != self.current.tracking_edit {
-            return None;
-        }
-
         let edit_hwnd = hwnd(self.current.tracking_edit);
         let text = get_window_text_safe(edit_hwnd);
         if !should_auto_intercept_in_postalmate(&text) {
             return None;
         }
-
-        // Immediately clear raw QR payload from TrackingEdit so PostalMate never ingests it.
-        set_edit_text(edit_hwnd, "");
+        // Clear asynchronously so hook threads never stall on cross-process WM_SETTEXT.
+        self.clear_tracking_edit_async();
         Some(text)
     }
 
-    /// Injects an extracted RMA or tracking string directly into PostalMate's Drop-Off
-    /// `TrackingEdit` and clicks `OK` (never touching the user's clipboard).
-    ///
-    /// When `set_carrier_ups` is `true` (all non-`1Z` QR Hub codes), also switches the newly
-    /// added row's Carrier column from `Auto-Detect` to `UPS` and automatically accepts
-    /// PostalMate's `"Confirm"` warning dialog (`"This does not appear to be a valid tracking
-    /// number for UPS..."`).
-    ///
-    /// When `stay_in_qr_hub` is `true`, restores foreground focus right back to `app_hwnd`
-    /// (Postal Pro / QR Hub) once done so back-to-back QR scanning stays uninterrupted.
-    /// Prepares Drop-Off controls for injection (opening Drop-Off if needed) without blocking
-    /// the hook thread on long UI automation waits.
+    /// Prepares Drop-Off controls for injection (opening Drop-Off from Home if needed).
     pub fn prepare_dropoff_for_inject(&mut self) -> Result<DropOffControls, String> {
         let mut c = self.refresh();
         if c.process_id == 0 {
             return Err("PostalMate is not running".to_string());
         }
 
-        // If Drop-Off is not yet open, open it from the main home screen automatically
-        // (never mid-shipment, since PostalMate shares one shipment session).
         if !c.is_dropoff_open() && self.open_dropoff() {
             for _ in 0..24 {
                 thread::sleep(Duration::from_millis(50));
@@ -453,7 +358,7 @@ impl PostalMateBridge {
         } else {
             self.allow_email_popup_until = None;
         }
-        let _ = unsafe { PostMessageW(hwnd(c.record_button), BM_CLICK, WPARAM(0), LPARAM(0)) };
+        click_button_hwnd(hwnd(c.record_button));
         Some(if request_email_popup {
             "Recording (Email prompt shown)...".to_string()
         } else if c.is_no_receipts_checked() {
@@ -468,11 +373,9 @@ impl PostalMateBridge {
         if !c.is_dropoff_open() || c.qr_button == 0 {
             return None;
         }
-        let btn = hwnd(c.qr_button);
-        if unsafe { !IsWindowEnabled(btn).as_bool() } {
+        if !click_button_hwnd(hwnd(c.qr_button)) {
             return Some("PM QR button disabled".to_string());
         }
-        let _ = unsafe { PostMessageW(btn, BM_CLICK, WPARAM(0), LPARAM(0)) };
         Some("Opening PostalMate QR menu...".to_string())
     }
 
@@ -482,18 +385,8 @@ impl PostalMateBridge {
             return None;
         }
         let was_checked = c.is_no_receipts_checked();
-        let _ =
-            unsafe { PostMessageW(hwnd(c.no_receipts_checkbox), BM_CLICK, WPARAM(0), LPARAM(0)) };
-        let drop_raw = c.dropoff_window;
-        let edit_raw = c.tracking_edit;
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(60));
-            let drop = hwnd(drop_raw);
-            let edit = hwnd(edit_raw);
-            if unsafe { IsWindow(drop).as_bool() && IsWindowEnabled(drop).as_bool() } {
-                focus_control(drop, edit);
-            }
-        });
+        click_button_hwnd(hwnd(c.no_receipts_checkbox));
+        restore_dropoff_edit_focus_async(c.dropoff_window, c.tracking_edit, 60);
         Some(if was_checked {
             "Receipt mode: PRINT".to_string()
         } else {
@@ -506,17 +399,8 @@ impl PostalMateBridge {
         if !c.is_dropoff_open() || !c.is_delete_enabled() {
             return Some("No item selected to delete".to_string());
         }
-        let _ = unsafe { PostMessageW(hwnd(c.delete_button), BM_CLICK, WPARAM(0), LPARAM(0)) };
-        let drop_raw = c.dropoff_window;
-        let edit_raw = c.tracking_edit;
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(120));
-            let drop = hwnd(drop_raw);
-            let edit = hwnd(edit_raw);
-            if unsafe { IsWindow(drop).as_bool() && IsWindowEnabled(drop).as_bool() } {
-                focus_control(drop, edit);
-            }
-        });
+        click_button_hwnd(hwnd(c.delete_button));
+        restore_dropoff_edit_focus_async(c.dropoff_window, c.tracking_edit, 120);
         Some("Deleted selected item".to_string())
     }
 
@@ -525,7 +409,7 @@ impl PostalMateBridge {
         if !c.is_dropoff_open() || c.close_button == 0 || self.has_open_modal_over_dropoff() {
             return None;
         }
-        let _ = unsafe { PostMessageW(hwnd(c.close_button), BM_CLICK, WPARAM(0), LPARAM(0)) };
+        click_button_hwnd(hwnd(c.close_button));
         Some("Closing Drop-Off...".to_string())
     }
 
@@ -566,19 +450,15 @@ impl PostalMateBridge {
         if unsafe { !IsWindowEnabled(main).as_bool() } {
             return false;
         }
-        if c.main_dropoff_button != 0 {
-            let btn = hwnd(c.main_dropoff_button);
-            if unsafe { IsWindowEnabled(btn).as_bool() } {
-                let _ = unsafe { PostMessageW(btn, BM_CLICK, WPARAM(0), LPARAM(0)) };
-                focus_dropoff_when_ready_async(c.process_id);
-                return true;
-            }
+        if c.main_dropoff_button != 0 && click_button_hwnd(hwnd(c.main_dropoff_button)) {
+            focus_dropoff_when_ready_async(c.process_id);
+            return true;
         }
         false
     }
 
     /// Reads the live geometry and selection state of PostalMate Home Screen's left
-    /// sidebar `TListBox` (timeout-safe so it can never stall on a busy PostalMate thread).
+    /// sidebar `TListBox` (timeout-safe).
     pub fn get_home_tab_list_info(&self) -> Option<HomeTabListInfo> {
         if !self.current.is_main_ship_visible
             || self.current.is_dropoff_open()
@@ -613,9 +493,8 @@ impl PostalMateBridge {
         })
     }
 
-    /// Switches PostalMate's Home Screen tab (`0 = Ship/Mail`, `1 = Pack/Crate`,
-    /// `2 = Quote`, `3 = Receive/Hold`, `4 = Other Activities`) off the keyboard hook thread
-    /// without moving the user's mouse cursor.
+    /// Switches PostalMate's Home Screen tab (`0 = Ship/Mail` .. `4 = Other Activities`)
+    /// off the keyboard hook thread without moving the user's mouse cursor.
     pub fn select_home_tab(&self, tab_index: usize) -> bool {
         let Some(info) = self.get_home_tab_list_info() else {
             return false;
@@ -627,19 +506,22 @@ impl PostalMateBridge {
             return true;
         }
 
+        let pm_pid = self.current.process_id;
         let lb_raw = info.hwnd;
         let prev_sheet = self.current.main_active_tab_sheet;
         let top_index = info.top_index;
         let item_height = info.item_height;
         let width = (info.rect.right - info.rect.left).max(40);
+        let gen = self.home_tab_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_ref = Arc::clone(&self.home_tab_gen);
 
         thread::spawn(move || {
             let lb = hwnd(lb_raw);
             if unsafe { !IsWindow(lb).as_bool() || !IsWindowEnabled(lb).as_bool() } {
                 return;
             }
-            // Primary: LB_SETCURSEL + WM_COMMAND(LBN_SELCHANGE) directly triggers Delphi's
-            // TCustomListBox.CNCommand -> OnClick without touching mouse capture or VK_CONTROL.
+            // Primary: LB_SETCURSEL + WM_COMMAND(LBN_SELCHANGE) triggers Delphi's OnClick
+            // directly without touching mouse capture or VK_CONTROL.
             let _ = send_msg_timeout(lb, LB_SETCURSEL, WPARAM(tab_index), LPARAM(0));
             if let Ok(parent) = unsafe { GetParent(lb) } {
                 if !parent.0.is_null() {
@@ -649,49 +531,46 @@ impl PostalMateBridge {
                 }
             }
 
-            // Wait briefly to see if the previous TTabSheet hid (meaning tab switched).
+            // Wait briefly for the previous TTabSheet to hide (confirming the switch).
             for _ in 0..5 {
                 thread::sleep(Duration::from_millis(12));
+                if gen_ref.load(Ordering::SeqCst) != gen {
+                    return;
+                }
                 if prev_sheet == 0 || unsafe { !IsWindowVisible(hwnd(prev_sheet)).as_bool() } {
                     return;
                 }
             }
 
-            // Fallback: post client-area left click directly to the target row inside TListBox.
-            if tab_index >= top_index {
+            // Fallback (only if still latest switch, PostalMate still foreground, and tab didn't move):
+            if gen_ref.load(Ordering::SeqCst) == gen
+                && is_pid_foreground(pm_pid)
+                && tab_index >= top_index
+            {
                 let rel_y = ((tab_index - top_index) as i32) * item_height + item_height / 2;
                 let rel_x = (width / 2).clamp(10, width - 10);
-                let lp = LPARAM(((rel_y as isize) << 16) | ((rel_x as isize) & 0xFFFF));
-                let _ = unsafe { PostMessageW(lb, WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), lp) };
-                let _ = unsafe { PostMessageW(lb, WM_LBUTTONUP, WPARAM(0), lp) };
+                let _ = client_click_hwnd(lb, rel_x, rel_y, 120);
             }
         });
         true
     }
 
     /// Clicks a visible, enabled Home Screen `TBitBtn` via `BM_CLICK` (never steals cursor).
-    /// When `is_dropoff` is true, also focuses Drop-Off's tracking input once open.
     pub fn click_home_button(&self, btn_raw: isize, is_dropoff: bool) -> bool {
         if btn_raw == 0 || !self.current.is_main_ship_visible || self.current.is_dropoff_open() {
             return false;
         }
-        let btn = hwnd(btn_raw);
-        if unsafe {
-            !IsWindow(btn).as_bool()
-                || !IsWindowVisible(btn).as_bool()
-                || !IsWindowEnabled(btn).as_bool()
-        } {
+        if !click_button_hwnd(hwnd(btn_raw)) {
             return false;
         }
-        let _ = unsafe { PostMessageW(btn, BM_CLICK, WPARAM(0), LPARAM(0)) };
         if is_dropoff {
             focus_dropoff_when_ready_async(self.current.process_id);
         }
         true
     }
 
-    /// Keyboard / HUD (`F4` or "Carrier Menu") carrier dropdown opener for the active row in
-    /// `TDBGrid`. (The 1-click mouse hook was intentionally removed.)
+    /// Keyboard / HUD (`F4` or "Carrier ▾") carrier dropdown opener for the active row in
+    /// `TDBGrid`, sharing the exact same cursor-safe, occlusion-checked state machine as auto-UPS.
     pub fn trigger_carrier_dropdown(&self, cfg: &PostalMateConfig) -> Option<String> {
         if !self.current.is_dropoff_open() || self.current.grid == 0 {
             return None;
@@ -712,58 +591,14 @@ impl PostalMateBridge {
 
         thread::spawn(move || {
             let _guard = BusyReset(busy);
-            let drop = hwnd(drop_raw);
-            let grid = hwnd(grid_raw);
-            if unsafe { !IsWindow(grid).as_bool() || !IsWindowEnabled(drop).as_bool() } {
-                return;
-            }
-            let Some(grid_rect) = get_window_rect(grid) else {
-                return;
-            };
-            if is_grid_popup_open(pid) {
-                return;
-            }
-
-            let active_y = find_active_grid_row_rel_y(grid, grid_rect);
-            let carrier_x = grid_rect.left
-                + ((grid_rect.right - grid_rect.left) as f32 * ((start_ratio + end_ratio) * 0.5))
-                    as i32;
-            let carrier_y = grid_rect.top + active_y;
-
-            let mut prev = POINT::default();
-            let had_prev = unsafe { GetCursorPos(&mut prev).is_ok() };
-
-            send_tagged_click(carrier_x, carrier_y);
-            thread::sleep(Duration::from_millis(45));
-            if !is_grid_popup_open(pid) {
-                let mut inplace = find_grid_inplace_editor(grid);
-                if inplace.0.is_null()
-                    || !is_inplace_in_carrier_col(inplace, grid_rect, start_ratio, end_ratio)
-                {
-                    send_tagged_click(carrier_x, carrier_y);
-                    thread::sleep(Duration::from_millis(45));
-                    inplace = find_grid_inplace_editor(grid);
-                }
-                if !is_grid_popup_open(pid) {
-                    send_tagged_alt_down();
-                    thread::sleep(Duration::from_millis(45));
-                }
-                if !is_grid_popup_open(pid)
-                    && !inplace.0.is_null()
-                    && unsafe { IsWindowVisible(inplace).as_bool() }
-                    && is_inplace_in_carrier_col(inplace, grid_rect, start_ratio, end_ratio)
-                {
-                    if let Some(ir) = get_window_rect(inplace) {
-                        if ir.right - ir.left > 16 {
-                            send_tagged_click(ir.right - 9, (ir.top + ir.bottom) / 2);
-                        }
-                    }
-                }
-            }
-
-            if had_prev {
-                let _ = unsafe { SetCursorPos(prev.x, prev.y) };
-            }
+            let _ = open_carrier_dropdown(
+                pid,
+                hwnd(drop_raw),
+                hwnd(grid_raw),
+                start_ratio,
+                end_ratio,
+                false,
+            );
         });
 
         Some("Carrier dropdown opened".to_string())
@@ -789,14 +624,15 @@ impl PostalMateBridge {
             return None;
         }
 
-        for h in enum_process_top_windows(self.current.process_id, true) {
+        let pm_pid = self.current.process_id;
+        for h in enum_process_top_windows(pm_pid, true) {
             let raw = h.0 as isize;
             if self.dismissed_dialogs.contains(&raw) {
                 continue;
             }
             if get_class_name(h) == "TFormPMReceiptPrintConfirm" {
                 self.dismissed_dialogs.insert(raw);
-                thread::spawn(move || handle_receipt_options_dialog(raw));
+                thread::spawn(move || handle_receipt_options_dialog(pm_pid, raw));
                 return Some("Receipt Options skipped -> Printing".to_string());
             }
         }
@@ -804,13 +640,9 @@ impl PostalMateBridge {
     }
 
     /// Watches for PostalMate's two non-1Z UPS upload warnings over Drop-Off:
-    /// 1. `TFormOnlineError` (`"Online Transaction Incomplete"`, e.g. `Error Code:58203 /
-    ///    Invalid tracking number`) → clicks `OK` (only while `TFormDropOff` is open).
-    /// 2. `#32770` `"Error"` TaskDialog (`"UPS Access Point™ upload failed..."`) → verifies
+    /// 1. `TFormOnlineError` (`"Online Transaction Incomplete"`) -> clicks `OK` while Drop-Off is open.
+    /// 2. `#32770` `"Error"` TaskDialog (`"UPS Access Point™ upload failed..."`) -> verifies
     ///    exact text via UI Automation before clicking `OK`.
-    ///
-    /// If `restore_qr_hub_hwnd` is non-null (QR Hub was open when the warning popped up),
-    /// brings QR Hub cleanly back to the foreground once the warning finishes closing.
     pub fn check_and_handle_ups_ap_error(
         &mut self,
         cfg: &PostalMateConfig,
@@ -841,23 +673,17 @@ impl PostalMateBridge {
             }
             let cls = get_class_name(h);
 
-            // 1. TFormOnlineError ("Online Transaction Incomplete") strictly over Drop-Off
             if dropoff_open && cls == "TFormOnlineError" {
-                let mut ok_btn = HWND(std::ptr::null_mut());
-                for child in enum_child_windows(h) {
+                let ok_btn = enum_child_windows(h).into_iter().find(|&child| {
                     if unsafe { !IsWindowVisible(child).as_bool() } {
-                        continue;
+                        return false;
                     }
                     let c_cls = get_class_name(child);
-                    if c_cls == "TBitBtn" || c_cls == "TButton" {
-                        let txt = normalize_caption(&get_window_text_safe(child));
-                        if txt.eq_ignore_ascii_case("OK") {
-                            ok_btn = child;
-                            break;
-                        }
-                    }
-                }
-                if !ok_btn.0.is_null() {
+                    (c_cls == "TBitBtn" || c_cls == "TButton")
+                        && normalize_caption(&get_window_text_safe(child))
+                            .eq_ignore_ascii_case("OK")
+                });
+                if let Some(ok_btn) = ok_btn {
                     self.dismissed_dialogs.insert(raw);
                     let ok_raw = ok_btn.0 as isize;
                     thread::spawn(move || {
@@ -871,12 +697,10 @@ impl PostalMateBridge {
                 continue;
             }
 
-            // 2. #32770 "Error" TaskDialog ("UPS Access Point™ upload failed...")
             if cls != "#32770" {
                 continue;
             }
-            let title = normalize_caption(&get_window_text_safe(h));
-            if !title.eq_ignore_ascii_case("Error") {
+            if !normalize_caption(&get_window_text_safe(h)).eq_ignore_ascii_case("Error") {
                 continue;
             }
 
@@ -892,8 +716,7 @@ impl PostalMateBridge {
                 if c_cls == "DirectUIHWND" {
                     has_direct_ui = true;
                 } else if c_cls == "Button" {
-                    let txt = normalize_caption(&get_window_text_safe(child));
-                    if txt.eq_ignore_ascii_case("OK") {
+                    if normalize_caption(&get_window_text_safe(child)).eq_ignore_ascii_case("OK") {
                         ok_btn = child;
                     } else {
                         other_btn = true;
@@ -902,7 +725,6 @@ impl PostalMateBridge {
             }
 
             if has_direct_ui && !ok_btn.0.is_null() && !other_btn {
-                // Mark as inspected so we never spawn duplicate UIA checks for the same HWND.
                 self.dismissed_dialogs.insert(raw);
                 let ok_raw = ok_btn.0 as isize;
                 thread::spawn(move || {
@@ -914,10 +736,9 @@ impl PostalMateBridge {
         None
     }
 
-    /// One-time check upon entering `TFormShipToFindMain`: if the
-    /// `"Show only records for this customer"` checkbox is not already checked, checks it
-    /// once so previous recipients for the selected customer appear immediately, while still
-    /// allowing the user to uncheck it freely during the visit.
+    /// One-time check upon entering `TFormShipToFindMain`: checks
+    /// `"Show only records for this customer"` once if unchecked, while letting the user
+    /// uncheck it freely afterward and preserving search-box focus without stealing focus.
     pub fn check_and_handle_ship_to_filter(
         &mut self,
         cfg: &PostalMateConfig,
@@ -937,7 +758,6 @@ impl PostalMateBridge {
             return None;
         }
 
-        // Fresh page visit (window just became visible or recreated with a new HWND).
         if form_raw != self.ship_to_form_hwnd || self.ship_to_entered_at.is_none() {
             self.ship_to_form_hwnd = form_raw;
             self.ship_to_entered_at = Some(Instant::now());
@@ -949,8 +769,6 @@ impl PostalMateBridge {
             return None;
         }
 
-        // Wait ~180ms after page entry so PostalMate finishes its own FormShow auto-check logic
-        // before we read the checkbox state (avoids toggling off an auto-checked box).
         if self
             .ship_to_entered_at
             .is_none_or(|t| t.elapsed() < Duration::from_millis(180))
@@ -969,15 +787,10 @@ impl PostalMateBridge {
         }
 
         let chk = find_ship_to_customer_only_checkbox(form);
-        if chk.0.is_null() {
-            return None;
-        }
-        if unsafe { !IsWindowEnabled(chk).as_bool() } {
+        if chk.0.is_null() || unsafe { !IsWindowEnabled(chk).as_bool() } {
             return None;
         }
 
-        // Mark this visit handled regardless of whether we had to click it, so the user can
-        // uncheck it freely without Postal Pro ever re-checking it on the same visit.
         self.ship_to_checked_for_visit = true;
 
         if is_checkbox_checked_safe(chk) {
@@ -987,19 +800,24 @@ impl PostalMateBridge {
         let prev_focus = get_focused_child_in_window(form);
         let prev_was_edit = !prev_focus.0.is_null() && get_class_name(prev_focus) == "TEdit";
 
-        let _ = unsafe { PostMessageW(chk, BM_CLICK, WPARAM(0), LPARAM(0)) };
+        click_button_hwnd(chk);
 
         if prev_was_edit {
             let prev_raw = prev_focus.0 as isize;
+            let chk_raw = chk.0 as isize;
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(60));
                 let f = hwnd(form_raw);
                 let e = hwnd(prev_raw);
+                // Only return focus to the search box if Ship-To is STILL foreground and
+                // focus is still sitting on the checkbox we clicked (never steal focus!).
                 if unsafe {
-                    IsWindow(f).as_bool()
+                    GetForegroundWindow() == f
+                        && IsWindow(f).as_bool()
                         && IsWindowVisible(f).as_bool()
                         && IsWindowEnabled(f).as_bool()
                         && IsWindow(e).as_bool()
+                        && get_focused_child_in_window(f).0 as isize == chk_raw
                 } {
                     focus_control(f, e);
                 }
@@ -1017,8 +835,27 @@ impl Drop for BusyReset {
     }
 }
 
-/// Reads the TaskDialog (`DirectUIHWND`) body text via Windows UI Automation and clicks
-/// `OK` **only** if it is PostalMate's `"UPS Access Point™ upload failed"` notice.
+/// Returns focus to Drop-Off's tracking box after a short delay ONLY if `TFormDropOff` is
+/// still the active foreground window (never yanks focus from QR Hub or another app).
+fn restore_dropoff_edit_focus_async(drop_raw: isize, edit_raw: isize, delay_ms: u64) {
+    if drop_raw == 0 || edit_raw == 0 {
+        return;
+    }
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(delay_ms));
+        let drop = hwnd(drop_raw);
+        let edit = hwnd(edit_raw);
+        if unsafe {
+            GetForegroundWindow() == drop
+                && IsWindow(drop).as_bool()
+                && IsWindowEnabled(drop).as_bool()
+                && IsWindow(edit).as_bool()
+        } {
+            focus_control(drop, edit);
+        }
+    });
+}
+
 fn handle_ups_ap_error_dialog(dlg_raw: isize, ok_raw: isize, drop_raw: isize, restore_raw: isize) {
     thread::sleep(Duration::from_millis(25));
     let dlg = hwnd(dlg_raw);
@@ -1035,8 +872,6 @@ fn handle_ups_ap_error_dialog(dlg_raw: isize, ok_raw: isize, drop_raw: isize, re
     }
 }
 
-/// After dismissing a Drop-Off warning modal, waits briefly to make sure no immediate
-/// follow-up modal is open over `TFormDropOff`, then brings QR Hub back to the foreground.
 fn restore_qr_hub_if_clear(drop_raw: isize, restore_raw: isize) {
     if restore_raw == 0 {
         return;
@@ -1045,8 +880,6 @@ fn restore_qr_hub_if_clear(drop_raw: isize, restore_raw: isize) {
     let drop = hwnd(drop_raw);
     if !drop.0.is_null() && unsafe { IsWindow(drop).as_bool() && !IsWindowEnabled(drop).as_bool() }
     {
-        // Another modal (e.g. UPS Access Point error right after OnlineError) is still open;
-        // that handler will restore QR Hub once it finishes dismissing.
         return;
     }
     let app = hwnd(restore_raw);
@@ -1060,20 +893,25 @@ fn is_ups_access_point_upload_error(text: &str) -> bool {
     lower.contains("ups access point") && lower.contains("upload failed")
 }
 
-fn read_dialog_uia_text(dlg: HWND) -> Option<String> {
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let should_uninit = hr.is_ok();
-        struct ComUninit(bool);
-        impl Drop for ComUninit {
-            fn drop(&mut self) {
-                if self.0 {
-                    unsafe { CoUninitialize() };
-                }
-            }
-        }
-        let _guard = ComUninit(should_uninit);
+/// Strictly validates PostalMate's `#32770` `"Confirm"` TaskDialog body text when switching
+/// a non-1Z Drop-Off row to UPS, rejecting destructive confirmations (Delete / Discard / Close).
+fn is_ups_confirm_dialog_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("delete")
+        || lower.contains("discard")
+        || lower.contains("unsaved")
+        || lower.contains("void")
+        || lower.contains("cancel")
+    {
+        return false;
+    }
+    lower.contains("ups")
+        && (lower.contains("tracking") || lower.contains("valid") || lower.contains("carrier"))
+}
 
+fn read_dialog_uia_text(dlg: HWND) -> Option<String> {
+    let _com = ComGuard::init(COINIT_MULTITHREADED).ok()?;
+    unsafe {
         let uia: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
         let root = uia.ElementFromHandle(dlg).ok()?;
@@ -1086,25 +924,22 @@ fn read_dialog_uia_text(dlg: HWND) -> Option<String> {
             if let Ok(el) = elements.GetElement(i) {
                 if let Ok(name) = el.CurrentName() {
                     let s = name.to_string();
-                    if !s.trim().is_empty() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
                         if !combined.is_empty() {
                             combined.push(' ');
                         }
-                        combined.push_str(s.trim());
+                        combined.push_str(trimmed);
                     }
                 }
             }
         }
-        if combined.is_empty() {
-            None
-        } else {
-            Some(combined)
-        }
+        (!combined.is_empty()).then_some(combined)
     }
 }
 
-fn handle_receipt_options_dialog(dlg_raw: isize) {
-    thread::sleep(Duration::from_millis(25));
+fn handle_receipt_options_dialog(pm_pid: u32, dlg_raw: isize) {
+    thread::sleep(Duration::from_millis(30));
     let dlg = hwnd(dlg_raw);
     if unsafe { !IsWindow(dlg).as_bool() || !IsWindowVisible(dlg).as_bool() } {
         return;
@@ -1135,34 +970,62 @@ fn handle_receipt_options_dialog(dlg_raw: isize) {
         return;
     }
 
-    let mut printed_checked = is_tss_checkbox_checked(printed_chk);
-    let mut emailed_checked = is_tss_checkbox_checked(emailed_chk);
+    // Wait up to 200ms for both checkboxes to finish initial paint so we NEVER mistake an
+    // unpainted blank bitmap for an unchecked box and accidentally toggle Printed OFF.
+    let paint_deadline = Instant::now() + Duration::from_millis(200);
+    let (mut printed_state, mut emailed_state) = loop {
+        if unsafe { !IsWindow(dlg).as_bool() || !IsWindowVisible(dlg).as_bool() } {
+            return;
+        }
+        let p = read_tss_checkbox_state(printed_chk);
+        let e = read_tss_checkbox_state(emailed_chk);
+        if p.is_some() && e.is_some() {
+            break (p, e);
+        }
+        if Instant::now() >= paint_deadline {
+            crate::log::append("receipt_options: checkboxes unpainted/unreadable; aborting safely");
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
 
-    if emailed_checked {
-        toggle_tss_checkbox(emailed_chk);
-        thread::sleep(Duration::from_millis(35));
-        emailed_checked = is_tss_checkbox_checked(emailed_chk);
-        if emailed_checked {
-            click_control_left_tagged(emailed_chk);
-            thread::sleep(Duration::from_millis(45));
-            emailed_checked = is_tss_checkbox_checked(emailed_chk);
+    if emailed_state == Some(true) {
+        toggle_tss_checkbox_verified(pm_pid, emailed_chk, false);
+        emailed_state = read_tss_checkbox_state(emailed_chk);
+    }
+
+    if printed_state == Some(false) {
+        toggle_tss_checkbox_verified(pm_pid, printed_chk, true);
+        printed_state = read_tss_checkbox_state(printed_chk);
+    }
+
+    // Hard verification gate: ONLY click OK when Printed == Some(true) AND Emailed == Some(false).
+    if printed_state == Some(true) && emailed_state == Some(false) {
+        click_button_hwnd(ok_btn);
+    }
+}
+
+fn toggle_tss_checkbox_verified(pm_pid: u32, chk: HWND, desired: bool) {
+    // Tier 1: Zero-cursor direct client-area click using real control height (DPI-safe).
+    if let Some(cr) = get_client_rect(chk) {
+        let w = (cr.right - cr.left).max(1);
+        let h = (cr.bottom - cr.top).max(1);
+        let cx = 14.min(w / 2).max(2);
+        let cy = (h / 2).max(2);
+        let _ = client_click_hwnd(chk, cx, cy, 150);
+        thread::sleep(Duration::from_millis(40));
+        if read_tss_checkbox_state(chk) == Some(desired) {
+            return;
         }
     }
 
-    if !printed_checked {
-        toggle_tss_checkbox(printed_chk);
-        thread::sleep(Duration::from_millis(35));
-        printed_checked = is_tss_checkbox_checked(printed_chk);
-        if !printed_checked {
-            click_control_left_tagged(printed_chk);
+    // Tier 2: Verified occlusion-checked, coordinate-locked hardware click fallback.
+    if let Some(r) = get_window_rect(chk) {
+        let x = r.left + 14.min(((r.right - r.left) / 2).max(2));
+        let y = (r.top + r.bottom) / 2;
+        if verified_hardware_click(pm_pid, chk, x, y) {
             thread::sleep(Duration::from_millis(45));
-            printed_checked = is_tss_checkbox_checked(printed_chk);
         }
-    }
-
-    // Hard verification gate: ONLY click OK when Printed=true AND Emailed=false.
-    if printed_checked && !emailed_checked {
-        let _ = unsafe { PostMessageW(ok_btn, BM_CLICK, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -1217,103 +1080,171 @@ fn capture_window_bgra(target: HWND, width: i32, height: i32) -> Option<Vec<u8>>
         let _ = DeleteDC(mem_dc);
         ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
 
-        if lines > 0 {
-            Some(buf)
-        } else {
-            None
-        }
+        (lines > 0).then_some(buf)
     }
 }
 
-fn is_tss_checkbox_checked(chk: HWND) -> bool {
-    if chk.0.is_null() || unsafe { !IsWindow(chk).as_bool() } {
-        return false;
+/// Pure classifier for a captured Delphi `TSSCheckBox` BGRA image.
+/// Returns `None` when the surface is completely uniform (unpainted / blank frame) so
+/// callers wait instead of misreading an unpainted checkbox as unchecked.
+fn classify_tss_checkbox_bgra(bgra: &[u8], w: i32, h: i32) -> Option<bool> {
+    if w < 20 || h < 16 || bgra.len() < (w * h * 4) as usize {
+        return None;
     }
-    if get_class_name(chk) == "TCheckBox" {
-        return is_checkbox_checked_safe(chk);
+
+    // Sanity check: a painted checkbox always has luminance variance (box border vs fill).
+    let mut min_lum = 255u32;
+    let mut max_lum = 0u32;
+    let sample_w = w.min(28);
+    let sample_h = h.min(30);
+    for y in 0..sample_h {
+        for x in 0..sample_w {
+            let idx = ((y * w + x) * 4) as usize;
+            let lum = pixel_lum(bgra, idx);
+            min_lum = min_lum.min(lum);
+            max_lum = max_lum.max(lum);
+        }
     }
-    let Some(r) = get_window_rect(chk) else {
-        return false;
-    };
-    let w = r.right - r.left;
-    let h = r.bottom - r.top;
-    if w < 20 || h < 16 {
-        return false;
+    if max_lum.saturating_sub(min_lum) < 25 {
+        return None;
     }
-    let Some(bgra) = capture_window_bgra(chk, w, h) else {
-        return false;
-    };
+
     let max_x = (w - 1).min(27);
     let max_y = (h - 3).min(29);
     let mut dark = 0u32;
     for y in 4..max_y {
         for x in 4..max_x {
             let idx = ((y * w + x) * 4) as usize;
-            let b = bgra[idx] as u32;
-            let g = bgra[idx + 1] as u32;
-            let r_ch = bgra[idx + 2] as u32;
-            let lum = (299 * r_ch + 587 * g + 114 * b) / 1000;
-            if lum < 100 {
+            if pixel_lum(bgra, idx) < 100 {
                 dark += 1;
             }
         }
     }
-    dark >= 20
+    Some(dark >= 20)
+}
+
+fn read_tss_checkbox_state(chk: HWND) -> Option<bool> {
+    if chk.0.is_null() || unsafe { !IsWindow(chk).as_bool() } {
+        return None;
+    }
+    if get_class_name(chk) == "TCheckBox" {
+        return Some(is_checkbox_checked_safe(chk));
+    }
+    let r = get_window_rect(chk)?;
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    let bgra = capture_window_bgra(chk, w, h)?;
+    classify_tss_checkbox_bgra(&bgra, w, h)
+}
+
+#[inline]
+fn pixel_lum(bgra: &[u8], idx: usize) -> u32 {
+    let b = bgra[idx] as u32;
+    let g = bgra[idx + 1] as u32;
+    let r = bgra[idx + 2] as u32;
+    (299 * r + 587 * g + 114 * b) / 1000
+}
+
+/// Pure detector for the solid black `►` active-row indicator in `TDBGrid`'s left gutter.
+/// Scans the full grid height (no 340px cap) and ignores horizontal row-divider lines that
+/// span most of the gutter width so it always returns the vertical centroid of the active row.
+fn find_indicator_row_in_bgra(bgra: &[u8], w: i32, h: i32) -> Option<i32> {
+    if w < 40 || h < 50 || bgra.len() < (w * h * 4) as usize {
+        return None;
+    }
+    let x_start = 4;
+    let x_end = 33.min(w - 1);
+    let scan_w = (x_end - x_start) as u32;
+    if scan_w < 8 {
+        return None;
+    }
+    // A horizontal grid border spans > 60% of the gutter; the `►` arrow is compact (<= 55%).
+    let max_arrow_px = (scan_w * 55 / 100).max(8);
+
+    let y_start = 31;
+    let y_end = h - 4;
+    if y_end <= y_start {
+        return None;
+    }
+
+    let mut best_score = 0u64;
+    let mut best_centroid_y: Option<i32> = None;
+
+    let mut run_score = 0u64;
+    let mut run_weighted_y = 0u64;
+    let mut run_len = 0u32;
+
+    let flush_run = |run_score: &mut u64,
+                     run_weighted_y: &mut u64,
+                     run_len: &mut u32,
+                     best_score: &mut u64,
+                     best_centroid_y: &mut Option<i32>| {
+        if *run_len >= 3 && *run_score >= 12 && *run_score > *best_score {
+            *best_score = *run_score;
+            *best_centroid_y = Some((*run_weighted_y / *run_score) as i32);
+        }
+        *run_score = 0;
+        *run_weighted_y = 0;
+        *run_len = 0;
+    };
+
+    for y in y_start..y_end {
+        let mut dark = 0u32;
+        for x in x_start..x_end {
+            let idx = ((y * w + x) * 4) as usize;
+            if pixel_lum(bgra, idx) < 95 {
+                dark += 1;
+            }
+        }
+        if dark >= 2 && dark <= max_arrow_px {
+            run_score += dark as u64;
+            run_weighted_y += (y as u64) * (dark as u64);
+            run_len += 1;
+        } else {
+            flush_run(
+                &mut run_score,
+                &mut run_weighted_y,
+                &mut run_len,
+                &mut best_score,
+                &mut best_centroid_y,
+            );
+        }
+    }
+    flush_run(
+        &mut run_score,
+        &mut run_weighted_y,
+        &mut run_len,
+        &mut best_score,
+        &mut best_centroid_y,
+    );
+
+    best_centroid_y.filter(|&y| y >= 34)
 }
 
 fn find_active_grid_row_rel_y(grid: HWND, grid_rect: RECT) -> i32 {
     const FALLBACK_ROW1_Y: i32 = 43;
-    let w = grid_rect.right - grid_rect.left;
     let h = grid_rect.bottom - grid_rect.top;
-    if w < 40 || h < 50 {
-        return FALLBACK_ROW1_Y;
-    }
-    let Some(bgra) = capture_window_bgra(grid, w, h) else {
-        return FALLBACK_ROW1_Y;
-    };
-    let max_y = (h - 4).min(340);
-    let mut best_y = -1;
-    let mut best_dark = 0u32;
-    for y in 32..max_y {
-        let mut dark = 0u32;
-        for x in 3..33.min(w) {
-            let idx = ((y * w + x) * 4) as usize;
-            let b = bgra[idx] as u32;
-            let g = bgra[idx + 1] as u32;
-            let r_ch = bgra[idx + 2] as u32;
-            let lum = (299 * r_ch + 587 * g + 114 * b) / 1000;
-            if lum < 100 {
-                dark += 1;
+
+    // 1. Exact source of truth: if TDBGridInplaceEdit is already visible inside `grid`,
+    //    its vertical center IS the active row with zero pixel guesswork.
+    let inplace = find_grid_inplace_editor(grid);
+    if !inplace.0.is_null() {
+        if let Some(ir) = get_window_rect(inplace) {
+            let rel_y = ((ir.top + ir.bottom) / 2) - grid_rect.top;
+            if rel_y >= 30 && rel_y < h - 4 {
+                return rel_y;
             }
         }
-        if dark > best_dark {
-            best_dark = dark;
-            best_y = y;
+    }
+
+    // 2. Capture full grid and find the `►` active-row indicator cluster in the left gutter.
+    let w = grid_rect.right - grid_rect.left;
+    if let Some(bgra) = capture_window_bgra(grid, w, h) {
+        if let Some(y) = find_indicator_row_in_bgra(&bgra, w, h) {
+            return y;
         }
     }
-    if best_dark >= 6 && best_y >= 34 {
-        best_y
-    } else {
-        FALLBACK_ROW1_Y
-    }
-}
-
-fn toggle_tss_checkbox(chk: HWND) {
-    let lp = LPARAM((16 << 16) | 14);
-    let _ = unsafe { PostMessageW(chk, WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), lp) };
-    let _ = unsafe { PostMessageW(chk, WM_LBUTTONUP, WPARAM(0), lp) };
-}
-
-fn click_control_left_tagged(target: HWND) {
-    let Some(r) = get_window_rect(target) else {
-        return;
-    };
-    let mut prev = POINT::default();
-    let had_prev = unsafe { GetCursorPos(&mut prev).is_ok() };
-    send_tagged_click(r.left + 14, (r.top + r.bottom) / 2);
-    if had_prev {
-        let _ = unsafe { SetCursorPos(prev.x, prev.y) };
-    }
+    FALLBACK_ROW1_Y
 }
 
 pub fn set_edit_text(edit: HWND, text: &str) {
@@ -1329,7 +1260,6 @@ pub fn set_edit_text(edit: HWND, text: &str) {
             150,
             Some(&mut _res),
         );
-        // Notify parent TGroupBox/form via EN_CHANGE in case Delphi listens to OnChange.
         if let Ok(parent) = GetParent(edit) {
             if !parent.0.is_null() {
                 let ctrl_id = GetDlgCtrlID(edit) as usize;
@@ -1341,7 +1271,7 @@ pub fn set_edit_text(edit: HWND, text: &str) {
 }
 
 /// Ensures the Postal Pro window has `WS_EX_TOOLWINDOW` and NOT `WS_EX_APPWINDOW` so it
-/// never appears in the Windows taskbar or the Alt+Tab task switcher.
+/// never appears in the Windows taskbar or Alt+Tab.
 pub fn apply_ephemeral_tool_window_style(target: HWND) {
     if target.0.is_null() || unsafe { !IsWindow(target).as_bool() } {
         return;
@@ -1369,8 +1299,6 @@ pub fn show_window_and_focus(target: HWND) {
         return;
     }
     apply_ephemeral_tool_window_style(target);
-    // If the window was initialized off-screen to avoid startup flicker, center it cleanly
-    // inside the primary monitor's work area before showing it.
     if let Some(r) = get_window_rect(target) {
         if r.left < -5000 || r.top < -5000 {
             let mut work = RECT::default();
@@ -1426,6 +1354,9 @@ fn focus_dropoff_when_ready_async(pm_pid: u32) {
     thread::spawn(move || {
         for _ in 0..60 {
             thread::sleep(Duration::from_millis(50));
+            if !is_pid_foreground(pm_pid) {
+                return;
+            }
             for h in enum_process_top_windows(pm_pid, true) {
                 if get_class_name(h) == "TFormDropOff" && unsafe { IsWindowEnabled(h).as_bool() } {
                     let mut tmp = DropOffControls {
@@ -1434,7 +1365,7 @@ fn focus_dropoff_when_ready_async(pm_pid: u32) {
                         ..Default::default()
                     };
                     populate_dropoff_children(&mut tmp);
-                    if tmp.tracking_edit != 0 {
+                    if tmp.tracking_edit != 0 && is_pid_foreground(pm_pid) {
                         focus_control(h, hwnd(tmp.tracking_edit));
                     }
                     return;
@@ -1445,7 +1376,9 @@ fn focus_dropoff_when_ready_async(pm_pid: u32) {
 }
 
 pub fn bring_window_to_front(target: HWND) {
-    if target.0.is_null() || unsafe { !IsWindow(target).as_bool() } {
+    if target.0.is_null()
+        || unsafe { !IsWindow(target).as_bool() || IsHungAppWindow(target).as_bool() }
+    {
         return;
     }
     unsafe {
@@ -1453,7 +1386,8 @@ pub fn bring_window_to_front(target: HWND) {
             let _ = ShowWindow(target, SW_RESTORE);
         }
         let fg = GetForegroundWindow();
-        let fg_thread = if !fg.0.is_null() {
+        let fg_hung = !fg.0.is_null() && IsHungAppWindow(fg).as_bool();
+        let fg_thread = if !fg.0.is_null() && !fg_hung {
             GetWindowThreadProcessId(fg, None)
         } else {
             0
@@ -1479,7 +1413,13 @@ pub fn bring_window_to_front(target: HWND) {
 }
 
 pub fn focus_control(target_window: HWND, control: HWND) {
-    if control.0.is_null() || unsafe { !IsWindow(control).as_bool() } {
+    if control.0.is_null()
+        || unsafe {
+            !IsWindow(control).as_bool()
+                || !IsWindow(target_window).as_bool()
+                || IsHungAppWindow(target_window).as_bool()
+        }
+    {
         return;
     }
     unsafe {
@@ -1498,44 +1438,11 @@ pub fn focus_control(target_window: HWND, control: HWND) {
 }
 
 pub fn find_window_by_title(title: &str) -> Option<HWND> {
-    let cur_pid = std::process::id();
-    enum_process_top_windows(cur_pid, false)
+    enum_process_top_windows(std::process::id(), false)
         .into_iter()
         .find(|&h| get_window_text_local(h).trim() == title)
 }
 
-fn find_all_postalmate_pids() -> Vec<u32> {
-    let mut pids = Vec::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return pids;
-        };
-        let mut entry: PROCESSENTRY32W = zeroed();
-        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut entry).is_ok() {
-            loop {
-                let len = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if name.eq_ignore_ascii_case("PM_Win.exe") {
-                    pids.push(entry.th32ProcessID);
-                }
-                if Process32NextW(snap, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-    }
-    pids
-}
-
-/// Among all running `PM_Win.exe` PIDs, selects the one that owns a live PostalMate
-/// `TForm*` window (preferring `TFormDropOff`, then `TFormMainShip`, then any visible
-/// `TForm*` with a menu), falling back to the last PID if still starting up.
 fn select_active_postalmate_pid(pids: &[u32]) -> u32 {
     if pids.len() == 1 {
         return pids[0];
@@ -1549,17 +1456,18 @@ fn select_active_postalmate_pid(pids: &[u32]) -> u32 {
                 continue;
             }
             let cls = get_class_name(h);
-            let score = if cls == "TFormDropOff" && unsafe { IsWindowVisible(h).as_bool() } {
+            let visible = unsafe { IsWindowVisible(h).as_bool() };
+            let score = if cls == "TFormDropOff" && visible {
                 4
             } else if cls == "TFormMainShip" {
                 3
-            } else if unsafe { IsWindowVisible(h).as_bool() }
+            } else if visible
                 && cls.starts_with("TForm")
                 && !is_ignored_auxiliary_class(&cls)
                 && unsafe { !GetMenu(h).0.is_null() }
             {
                 2
-            } else if cls.starts_with("TForm") && unsafe { IsWindowVisible(h).as_bool() } {
+            } else if cls.starts_with("TForm") && visible {
                 1
             } else {
                 0
@@ -1578,17 +1486,28 @@ fn find_ship_to_customer_only_checkbox(ship_to_form: HWND) -> HWND {
         if unsafe { !IsWindowVisible(h).as_bool() } {
             continue;
         }
-        if get_class_name(h) == "TCheckBox" {
-            let txt = normalize_caption(&get_window_text_safe(h)).to_ascii_lowercase();
-            if txt.contains("show only records for this customer") {
-                return h;
-            }
+        if get_class_name(h) == "TCheckBox"
+            && normalize_caption(&get_window_text_safe(h))
+                .to_ascii_lowercase()
+                .contains("show only records for this customer")
+        {
+            return h;
         }
     }
     HWND(std::ptr::null_mut())
 }
 
 fn populate_main_ship_children(c: &mut DropOffControls) {
+    let record_footer_panel = |c: &mut DropOffControls, h: HWND| {
+        if c.main_ship_footer_panel == 0 {
+            if let Ok(parent) = unsafe { GetParent(h) } {
+                if !parent.0.is_null() && get_class_name(parent) == "TPanel" {
+                    c.main_ship_footer_panel = parent.0 as isize;
+                }
+            }
+        }
+    };
+
     for h in enum_child_windows(hwnd(c.main_ship_window)) {
         if unsafe { !IsWindowVisible(h).as_bool() } {
             continue;
@@ -1614,24 +1533,12 @@ fn populate_main_ship_children(c: &mut DropOffControls) {
                 if c.main_pos_button == 0 {
                     c.main_pos_button = h.0 as isize;
                 }
-                if c.main_ship_footer_panel == 0 {
-                    if let Ok(parent) = unsafe { GetParent(h) } {
-                        if !parent.0.is_null() && get_class_name(parent) == "TPanel" {
-                            c.main_ship_footer_panel = parent.0 as isize;
-                        }
-                    }
-                }
+                record_footer_panel(c, h);
             } else if txt == "help" {
                 if c.main_help_button == 0 {
                     c.main_help_button = h.0 as isize;
                 }
-                if c.main_ship_footer_panel == 0 {
-                    if let Ok(parent) = unsafe { GetParent(h) } {
-                        if !parent.0.is_null() && get_class_name(parent) == "TPanel" {
-                            c.main_ship_footer_panel = parent.0 as isize;
-                        }
-                    }
-                }
+                record_footer_panel(c, h);
             } else {
                 if c.main_dropoff_button == 0 && txt.contains("drop-off") {
                     c.main_dropoff_button = h.0 as isize;
@@ -1644,9 +1551,6 @@ fn populate_main_ship_children(c: &mut DropOffControls) {
     }
 }
 
-/// Discovers the bottom footer panel (and leftmost visible button inside it) plus top
-/// scale header panel on an active non-Home PostalMate screen so the update banner docks
-/// cleanly in open space without covering buttons or tables.
 fn populate_active_ship_chrome(c: &mut DropOffControls) {
     let form = hwnd(c.active_ship_window);
     let mut footer_panel: isize = 0;
@@ -1679,17 +1583,11 @@ fn populate_active_ship_chrome(c: &mut DropOffControls) {
     c.active_ship_header_panel = header_panel;
 
     if footer_panel != 0 {
-        let fp = hwnd(footer_panel);
         let mut min_btn_left = i32::MAX;
-        for ch in enum_child_windows(fp) {
-            if unsafe { !IsWindowVisible(ch).as_bool() } {
-                continue;
-            }
-            if get_class_name(ch) == "TBitBtn" {
+        for ch in enum_child_windows(hwnd(footer_panel)) {
+            if unsafe { IsWindowVisible(ch).as_bool() } && get_class_name(ch) == "TBitBtn" {
                 if let Some(r) = get_window_rect(ch) {
-                    if r.left < min_btn_left {
-                        min_btn_left = r.left;
-                    }
+                    min_btn_left = min_btn_left.min(r.left);
                 }
             }
         }
@@ -1723,8 +1621,10 @@ fn populate_dropoff_children(c: &mut DropOffControls) {
                 }
             }
             "TCheckBox" => {
-                let txt = normalize_caption(&get_window_text_safe(h));
-                if txt.to_ascii_lowercase().contains("no receipt") {
+                if normalize_caption(&get_window_text_safe(h))
+                    .to_ascii_lowercase()
+                    .contains("no receipt")
+                {
                     c.no_receipts_checkbox = h.0 as isize;
                 }
             }
@@ -1733,8 +1633,7 @@ fn populate_dropoff_children(c: &mut DropOffControls) {
             }
             "TEdit" if unsafe { IsWindowVisible(h).as_bool() } => {
                 let parent = unsafe { GetParent(h).unwrap_or(HWND(std::ptr::null_mut())) };
-                let parent_txt = normalize_caption(&get_window_text_safe(parent));
-                let pl = parent_txt.to_ascii_lowercase();
+                let pl = normalize_caption(&get_window_text_safe(parent)).to_ascii_lowercase();
                 if pl.contains("tracking") || pl.contains("scan") {
                     c.tracking_edit = h.0 as isize;
                 }
@@ -1744,9 +1643,6 @@ fn populate_dropoff_children(c: &mut DropOffControls) {
     }
 }
 
-/// Preserves previously discovered `TFormDropOff` child handles across transient ticks
-/// where `PM_Win.exe` is busy (>50ms) validating a barcode and `SendMessageTimeoutW` times
-/// out reading child captions/parent titles.
 fn preserve_live_dropoff_children(dst: &mut DropOffControls, prev: &DropOffControls) {
     let keep = |dst_slot: &mut isize, prev_val: isize| {
         if *dst_slot == 0 && prev_val != 0 && unsafe { IsWindow(hwnd(prev_val)).as_bool() } {
@@ -1805,8 +1701,12 @@ fn is_inplace_in_carrier_col(inplace: HWND, grid_rect: RECT, start_r: f32, end_r
 }
 
 pub fn is_grid_popup_open(pm_pid: u32) -> bool {
+    !find_visible_grid_popup(pm_pid).0.is_null()
+}
+
+fn find_visible_grid_popup(pm_pid: u32) -> HWND {
     if pm_pid == 0 {
-        return false;
+        return HWND(std::ptr::null_mut());
     }
     for h in enum_process_top_windows(pm_pid, true) {
         let cls = get_class_name(h).to_ascii_lowercase();
@@ -1816,15 +1716,10 @@ pub fn is_grid_popup_open(pm_pid: u32) -> bool {
             || cls == "combolbox"
             || cls.contains("dropdown")
         {
-            return true;
+            return h;
         }
     }
-    false
-}
-
-fn is_non_modal_overlay_window(h: HWND) -> bool {
-    let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
-    (ex & WS_EX_TRANSPARENT.0) != 0 || (ex & WS_EX_NOACTIVATE.0) != 0
+    HWND(std::ptr::null_mut())
 }
 
 fn is_ignored_auxiliary_class(cls: &str) -> bool {
@@ -1858,85 +1753,8 @@ fn is_ignored_auxiliary_class(cls: &str) -> bool {
         || lower.contains("shadow")
 }
 
-fn send_tagged_click(x: i32, y: i32) {
-    unsafe {
-        let _ = SetCursorPos(x, y);
-    }
-    thread::sleep(Duration::from_millis(10));
-    unsafe {
-        let down = [INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dwFlags: MOUSEEVENTF_LEFTDOWN,
-                    dwExtraInfo: SYNTHETIC_TAG,
-                    ..zeroed()
-                },
-            },
-        }];
-        SendInput(&down, size_of::<INPUT>() as i32);
-    }
-    thread::sleep(Duration::from_millis(18));
-    unsafe {
-        let up = [INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dwFlags: MOUSEEVENTF_LEFTUP,
-                    dwExtraInfo: SYNTHETIC_TAG,
-                    ..zeroed()
-                },
-            },
-        }];
-        SendInput(&up, size_of::<INPUT>() as i32);
-    }
-}
-
-fn send_tagged_key(vk: VIRTUAL_KEY) {
-    unsafe {
-        let inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        dwExtraInfo: SYNTHETIC_TAG,
-                        ..zeroed()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        dwExtraInfo: SYNTHETIC_TAG,
-                        ..zeroed()
-                    },
-                },
-            },
-        ];
-        SendInput(&inputs, size_of::<INPUT>() as i32);
-    }
-}
-
-fn log_bridge(msg: &str) {
-    if let Some(dir) = crate::config::config_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("postalpro.log"))
-        {
-            use std::io::Write;
-            let _ = writeln!(f, "{msg}");
-        }
-    }
-}
-
-/// Executes the full tracking injection + optional UPS carrier switch + QR Hub focus return.
-/// Designed to run off the `WH_KEYBOARD_LL` hook thread so low-level keyboard hooks never stall.
+/// Executes tracking injection + optional UPS carrier switch + clean focus restoration.
+/// Always runs serialized off the hook thread so concurrent scans never fight over input.
 pub fn execute_inject_tracking(
     c: DropOffControls,
     text: &str,
@@ -1957,9 +1775,8 @@ pub fn execute_inject_tracking(
 
     let want_ups = set_carrier_ups && cfg.auto_set_ups_carrier && c.grid != 0;
 
-    // If we are about to interact with TDBGrid (UPS carrier switch), temporarily hide QR Hub
-    // BEFORE clicking OK so PostalMate is already foreground and unoccluded throughout.
-    if want_ups
+    // Hide QR Hub before interacting with TDBGrid so PostalMate is foreground & unoccluded.
+    if (want_ups || !stay_in_qr_hub)
         && !app_hwnd.0.is_null()
         && unsafe { IsWindow(app_hwnd).as_bool() && IsWindowVisible(app_hwnd).as_bool() }
     {
@@ -1977,32 +1794,31 @@ pub fn execute_inject_tracking(
 
     set_edit_text(edit_hwnd, trimmed);
     thread::sleep(Duration::from_millis(25));
-    let _ = unsafe { PostMessageW(ok_hwnd, BM_CLICK, WPARAM(0), LPARAM(0)) };
+    click_button_hwnd(ok_hwnd);
 
-    // Wait up to 1.5s for PostalMate to ingest the entry into TDBGrid (TrackingEdit clears
-    // AND Record enables). First row on a fresh Drop-Off screen can take 500-900ms!
+    // Wait up to 2.5s for PostalMate to ingest the entry (cold first row can take 1.7s+).
     let wait_start = Instant::now();
     let mut retried_ok = false;
-    for _ in 0..60 {
+    for _ in 0..100 {
         thread::sleep(Duration::from_millis(25));
         if unsafe { !IsWindowEnabled(drop_hwnd).as_bool() } {
             break;
         }
         let edit_empty = get_window_text_safe(edit_hwnd).trim().is_empty();
-        let rec_en = c.is_record_enabled();
-        if edit_empty && rec_en {
+        if edit_empty && c.is_record_enabled() {
             break;
         }
-        if !retried_ok && !edit_empty && wait_start.elapsed() >= Duration::from_millis(250) {
+        if !retried_ok && !edit_empty && wait_start.elapsed() >= Duration::from_millis(350) {
             retried_ok = true;
             bring_window_to_front(drop_hwnd);
-            let _ = unsafe { PostMessageW(ok_hwnd, BM_CLICK, WPARAM(0), LPARAM(0)) };
+            click_button_hwnd(ok_hwnd);
         }
     }
+
     let edit_empty = get_window_text_safe(edit_hwnd).trim().is_empty();
     let rec_en = c.is_record_enabled();
     let drop_en = unsafe { IsWindowEnabled(drop_hwnd).as_bool() };
-    log_bridge(&format!(
+    crate::log::append(&format!(
         "inject_wait: ms={} edit_empty={} record_en={} drop_en={} want_ups={}",
         wait_start.elapsed().as_millis(),
         edit_empty,
@@ -2037,7 +1853,6 @@ pub fn execute_inject_tracking(
     }
 
     if stay_in_qr_hub && !app_hwnd.0.is_null() && unsafe { IsWindow(app_hwnd).as_bool() } {
-        // Return focus straight back to QR Hub so staff can scan the next QR uninterrupted.
         thread::sleep(Duration::from_millis(60));
         show_window_and_focus(app_hwnd);
     } else if !stay_in_qr_hub {
@@ -2052,38 +1867,52 @@ pub fn execute_inject_tracking(
     ))
 }
 
-/// Switches the active row's Carrier cell in PostalMate's Drop-Off `TDBGrid` from
-/// `Auto-Detect` to `UPS` by opening `TPopupDataList` and clicking the `UPS` row directly
-/// below the highlighted `Auto-detect` row, then automatically clicks `&Yes` on
-/// PostalMate's `#32770` `"Confirm"` TaskDialog.
-fn set_active_row_carrier_to_ups(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropdownOutcome {
+    Opened(HWND),
+    AlreadyUps,
+    Failed,
+}
+
+/// Shared, cursor-safe state machine that opens the active row's Carrier `TPopupDataList`
+/// in PostalMate's Drop-Off `TDBGrid` (used by both `F4` and auto-UPS).
+///
+/// Phase 1 uses direct client-area window messages (`WM_LBUTTONDOWN`/`WM_LBUTTONUP`) +
+/// `Alt+Down` so the user's physical cursor is NEVER touched. Only if Delphi rejects posted
+/// messages does Phase 2 fall back to occlusion-checked, coordinate-locked hardware clicks.
+fn open_carrier_dropdown(
     pm_pid: u32,
     drop_hwnd: HWND,
     grid_hwnd: HWND,
-    tracking_edit_hwnd: HWND,
-    app_hwnd: HWND,
     start_ratio: f32,
     end_ratio: f32,
-) -> bool {
+    skip_if_already_ups: bool,
+) -> DropdownOutcome {
+    let is_ready = || unsafe {
+        IsWindow(drop_hwnd).as_bool()
+            && IsWindowVisible(drop_hwnd).as_bool()
+            && IsWindowEnabled(drop_hwnd).as_bool()
+            && IsWindow(grid_hwnd).as_bool()
+            && IsWindowVisible(grid_hwnd).as_bool()
+            && !IsHungAppWindow(drop_hwnd).as_bool()
+    };
+
+    if !is_ready() {
+        return DropdownOutcome::Failed;
+    }
+
+    let existing_popup = find_visible_grid_popup(pm_pid);
+    if !existing_popup.0.is_null() {
+        return DropdownOutcome::Opened(existing_popup);
+    }
+
     let Some(grid_rect) = get_window_rect(grid_hwnd) else {
-        log_bridge("auto_ups: failed to get grid_rect");
-        return false;
+        crate::log::append("carrier_dropdown: failed to get grid_rect");
+        return DropdownOutcome::Failed;
     };
     let grid_w = grid_rect.right - grid_rect.left;
     if grid_w < 100 {
-        log_bridge("auto_ups: grid_rect too small");
-        return false;
-    }
-
-    let mut prev_cursor = POINT::default();
-    let had_prev = unsafe { GetCursorPos(&mut prev_cursor).is_ok() };
-
-    // Ensure QR Hub is hidden and TFormDropOff + TDBGrid have foreground/keyboard focus.
-    if !app_hwnd.0.is_null()
-        && unsafe { IsWindow(app_hwnd).as_bool() && IsWindowVisible(app_hwnd).as_bool() }
-    {
-        hide_window(app_hwnd);
-        thread::sleep(Duration::from_millis(35));
+        return DropdownOutcome::Failed;
     }
 
     unsafe {
@@ -2091,31 +1920,18 @@ fn set_active_row_carrier_to_ups(
         let _ = BringWindowToTop(drop_hwnd);
     }
     focus_control(drop_hwnd, grid_hwnd);
-    thread::sleep(Duration::from_millis(50));
+    thread::sleep(Duration::from_millis(45));
+
+    if !is_ready() {
+        return DropdownOutcome::Failed;
+    }
 
     let active_y = find_active_grid_row_rel_y(grid_hwnd, grid_rect);
-    let carrier_x = grid_rect.left + (grid_w as f32 * ((start_ratio + end_ratio) * 0.5)) as i32;
-    let carrier_y = grid_rect.top + active_y;
-    let direct_arrow_x = grid_rect.left + (grid_w as f32 * (end_ratio - 0.014)) as i32;
-
-    // Verify the point is actually over PostalMate (not occluded by another window).
-    let hit_hwnd = unsafe {
-        WindowFromPoint(POINT {
-            x: carrier_x,
-            y: carrier_y,
-        })
-    };
-    let mut hit_pid = 0u32;
-    if !hit_hwnd.0.is_null() {
-        unsafe {
-            GetWindowThreadProcessId(hit_hwnd, Some(&mut hit_pid));
-        }
-    }
-    if hit_pid != pm_pid {
-        log_bridge(&format!(
-            "auto_ups: carrier point ({carrier_x},{carrier_y}) occluded by pid={hit_pid} (expected {pm_pid})"
-        ));
-    }
+    let max_safe_x = (grid_w - 22).max(40);
+    let carrier_rel_x =
+        ((grid_w as f32 * ((start_ratio + end_ratio) * 0.5)) as i32).clamp(40, max_safe_x);
+    let arrow_rel_x =
+        ((grid_w as f32 * (end_ratio - 0.014)) as i32).clamp(carrier_rel_x, max_safe_x);
 
     let wait_for_popup = |max_ms: u64| -> HWND {
         let deadline = Instant::now() + Duration::from_millis(max_ms);
@@ -2124,10 +1940,10 @@ fn set_active_row_carrier_to_ups(
             if !h.0.is_null() {
                 return h;
             }
-            if Instant::now() >= deadline {
+            if !is_ready() || Instant::now() >= deadline {
                 return HWND(std::ptr::null_mut());
             }
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(20));
         }
     };
 
@@ -2138,6 +1954,9 @@ fn set_active_row_carrier_to_ups(
             if !p.0.is_null() {
                 return (HWND(std::ptr::null_mut()), p);
             }
+            if !is_ready() {
+                return (HWND(std::ptr::null_mut()), HWND(std::ptr::null_mut()));
+            }
             let h = find_grid_inplace_editor(grid_hwnd);
             if !h.0.is_null() && is_inplace_in_carrier_col(h, grid_rect, start_ratio, end_ratio) {
                 return (h, HWND(std::ptr::null_mut()));
@@ -2145,102 +1964,218 @@ fn set_active_row_carrier_to_ups(
             if Instant::now() >= deadline {
                 return (HWND(std::ptr::null_mut()), HWND(std::ptr::null_mut()));
             }
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(20));
         }
     };
 
-    let click_inplace_arrow = |inplace: HWND| -> HWND {
-        if let Some(ir) = get_window_rect(inplace) {
-            if ir.right - ir.left > 16 {
-                send_tagged_click(ir.right - 9, (ir.top + ir.bottom) / 2);
-                return wait_for_popup(350);
+    let inplace_is_already_ups = |inplace: HWND| -> bool {
+        skip_if_already_ups
+            && !inplace.0.is_null()
+            && normalize_caption(&get_window_text_safe(inplace)).eq_ignore_ascii_case("UPS")
+    };
+
+    let open_inplace_client_only = |inplace: HWND| -> DropdownOutcome {
+        if inplace_is_already_ups(inplace) {
+            return DropdownOutcome::AlreadyUps;
+        }
+        if let Some(cr) = get_client_rect(inplace) {
+            let iw = cr.right - cr.left;
+            let ih = cr.bottom - cr.top;
+            if iw > 16 && ih > 4 && client_click_hwnd(inplace, iw - 9, ih / 2, 150) {
+                let p = wait_for_popup(180);
+                if !p.0.is_null() {
+                    return DropdownOutcome::Opened(p);
+                }
             }
         }
-        HWND(std::ptr::null_mut())
+        if is_ready() && is_pid_foreground(pm_pid) {
+            send_tagged_alt_down();
+            let p = wait_for_popup(200);
+            if !p.0.is_null() {
+                return DropdownOutcome::Opened(p);
+            }
+        }
+        DropdownOutcome::Failed
     };
 
-    // Stage 1: Click Carrier cell center to select the Carrier column (or enter edit mode).
-    send_tagged_click(carrier_x, carrier_y);
-    let (mut inplace, mut popup) = wait_for_inplace_or_popup(250);
+    let screen_to_client_pt = |target: HWND, sx: i32, sy: i32| -> Option<(i32, i32)> {
+        let mut pt = POINT { x: sx, y: sy };
+        unsafe { ScreenToClient(target, &mut pt).as_bool() }.then_some((pt.x, pt.y))
+    };
 
-    // Stage 2: If inplace editor appeared, click its dropdown arrow.
-    if popup.0.is_null() && !inplace.0.is_null() {
-        popup = click_inplace_arrow(inplace);
+    // ---- Phase 1: Zero-cursor direct client-area messages ----
+    let existing_inplace = find_grid_inplace_editor(grid_hwnd);
+    if !existing_inplace.0.is_null()
+        && is_inplace_in_carrier_col(existing_inplace, grid_rect, start_ratio, end_ratio)
+    {
+        match open_inplace_client_only(existing_inplace) {
+            DropdownOutcome::Failed => {}
+            other => return other,
+        }
+    } else if let Some((cx, cy)) = screen_to_client_pt(
+        grid_hwnd,
+        grid_rect.left + carrier_rel_x,
+        grid_rect.top + active_y,
+    ) {
+        if client_click_hwnd(grid_hwnd, cx, cy, 150) {
+            let (mut inplace, popup) = wait_for_inplace_or_popup(180);
+            if !popup.0.is_null() {
+                return DropdownOutcome::Opened(popup);
+            }
+            if inplace.0.is_null() && is_ready() {
+                // Second click offset +12px (outside double-click box) for Col 0 -> Col 1 transition.
+                let x2 = (carrier_rel_x + 12).min(max_safe_x);
+                if let Some((cx2, cy2)) =
+                    screen_to_client_pt(grid_hwnd, grid_rect.left + x2, grid_rect.top + active_y)
+                {
+                    if client_click_hwnd(grid_hwnd, cx2, cy2, 150) {
+                        let (inp2, pop2) = wait_for_inplace_or_popup(200);
+                        if !pop2.0.is_null() {
+                            return DropdownOutcome::Opened(pop2);
+                        }
+                        inplace = inp2;
+                    }
+                }
+            }
+            if !inplace.0.is_null() {
+                match open_inplace_client_only(inplace) {
+                    DropdownOutcome::Failed => {}
+                    other => return other,
+                }
+            }
+        }
     }
 
-    // Stage 3: Click Carrier cell a second time (offset +12px to avoid WM_LBUTTONDBLCLK)
-    // because Delphi TDBGrid requires a 2nd click when moving from Col 0 -> Col 1 on a fresh grid.
-    if popup.0.is_null() {
-        send_tagged_click(carrier_x + 12, carrier_y);
-        let (inp2, pop2) = wait_for_inplace_or_popup(300);
+    if !is_ready() {
+        return DropdownOutcome::Failed;
+    }
+
+    // ---- Phase 2: Verified, occlusion-checked, coordinate-locked hardware click fallback ----
+    let Some(grid_rect) = get_window_rect(grid_hwnd) else {
+        return DropdownOutcome::Failed;
+    };
+    let screen_carrier_x = grid_rect.left + carrier_rel_x;
+    let screen_carrier_y = grid_rect.top + active_y;
+    let screen_arrow_x = grid_rect.left + arrow_rel_x;
+
+    let click_inplace_hw = |inplace: HWND| -> DropdownOutcome {
+        if inplace_is_already_ups(inplace) {
+            return DropdownOutcome::AlreadyUps;
+        }
+        if let Some(ir) = get_window_rect(inplace) {
+            if ir.right - ir.left > 16
+                && verified_hardware_click(pm_pid, inplace, ir.right - 9, (ir.top + ir.bottom) / 2)
+            {
+                let p = wait_for_popup(260);
+                if !p.0.is_null() {
+                    return DropdownOutcome::Opened(p);
+                }
+            }
+        }
+        DropdownOutcome::Failed
+    };
+
+    // If Phase 1 already opened TDBGridInplaceEdit in the Carrier column, click its dropdown
+    // arrow directly without re-clicking the grid cell.
+    let phase1_inplace = find_grid_inplace_editor(grid_hwnd);
+    if !phase1_inplace.0.is_null()
+        && is_inplace_in_carrier_col(phase1_inplace, grid_rect, start_ratio, end_ratio)
+    {
+        match click_inplace_hw(phase1_inplace) {
+            DropdownOutcome::Failed => {}
+            other => return other,
+        }
+    }
+
+    if !verified_hardware_click(pm_pid, grid_hwnd, screen_carrier_x, screen_carrier_y) {
+        return DropdownOutcome::Failed;
+    }
+    let (inplace, popup) = wait_for_inplace_or_popup(220);
+    if !popup.0.is_null() {
+        return DropdownOutcome::Opened(popup);
+    }
+    if !inplace.0.is_null() {
+        match click_inplace_hw(inplace) {
+            DropdownOutcome::Failed => {}
+            other => return other,
+        }
+    }
+
+    if !is_ready() {
+        return DropdownOutcome::Failed;
+    }
+    let screen_carrier_x2 = grid_rect.left + (carrier_rel_x + 12).min(max_safe_x);
+    if verified_hardware_click(pm_pid, grid_hwnd, screen_carrier_x2, screen_carrier_y) {
+        let (inp2, pop2) = wait_for_inplace_or_popup(240);
         if !pop2.0.is_null() {
-            popup = pop2;
-        } else if !inp2.0.is_null() {
-            inplace = inp2;
-            popup = click_inplace_arrow(inplace);
+            return DropdownOutcome::Opened(pop2);
+        }
+        if !inp2.0.is_null() {
+            match click_inplace_hw(inp2) {
+                DropdownOutcome::Failed => {}
+                other => return other,
+            }
         }
     }
 
-    // Stage 4: Click the Carrier column's right-edge dropdown arrow directly (~x=815).
-    if popup.0.is_null() {
-        send_tagged_click(direct_arrow_x, carrier_y);
-        popup = wait_for_popup(350);
-    }
-
-    // Stage 5: Alt+Down (standard Delphi TDBGrid lookup dropdown hotkey).
-    if popup.0.is_null() {
-        send_tagged_alt_down();
-        popup = wait_for_popup(350);
-    }
-
-    // Stage 6: Enter (Delphi TDBGrid edit-mode key) + Alt+Down.
-    if popup.0.is_null() {
-        send_tagged_key(VK_RETURN);
-        thread::sleep(Duration::from_millis(60));
-        send_tagged_alt_down();
-        popup = wait_for_popup(350);
-    }
-
-    if popup.0.is_null() {
-        let fg = unsafe { GetForegroundWindow() };
-        let focused = get_focused_child_in_window(drop_hwnd);
-        let raw_inplace = find_grid_inplace_editor(grid_hwnd);
-        log_bridge(&format!(
-            "auto_ups: TPopupDataList did not open at ({carrier_x},{carrier_y}) arrow=({direct_arrow_x},{carrier_y}) fg=0x{:X} focus=0x{:X} inplace=0x{:X}",
-            fg.0 as usize,
-            focused.0 as usize,
-            raw_inplace.0 as usize
-        ));
-        if had_prev {
-            let _ = unsafe { SetCursorPos(prev_cursor.x, prev_cursor.y) };
+    if is_ready() && verified_hardware_click(pm_pid, grid_hwnd, screen_arrow_x, screen_carrier_y) {
+        let p = wait_for_popup(260);
+        if !p.0.is_null() {
+            return DropdownOutcome::Opened(p);
         }
+    }
+
+    if is_ready() && is_pid_foreground(pm_pid) {
+        send_tagged_alt_down();
+        let p = wait_for_popup(260);
+        if !p.0.is_null() {
+            return DropdownOutcome::Opened(p);
+        }
+    }
+
+    crate::log::append(&format!(
+        "carrier_dropdown: TPopupDataList did not open at ({screen_carrier_x},{screen_carrier_y}) arrow=({screen_arrow_x},{screen_carrier_y})"
+    ));
+    DropdownOutcome::Failed
+}
+
+/// Switches the active row's Carrier cell in PostalMate's Drop-Off `TDBGrid` from
+/// `Auto-Detect` to `UPS`, then verifies and accepts PostalMate's `#32770` `"Confirm"` dialog.
+fn set_active_row_carrier_to_ups(
+    pm_pid: u32,
+    drop_hwnd: HWND,
+    grid_hwnd: HWND,
+    tracking_edit_hwnd: HWND,
+    app_hwnd: HWND,
+    start_ratio: f32,
+    end_ratio: f32,
+) -> bool {
+    if !app_hwnd.0.is_null()
+        && unsafe { IsWindow(app_hwnd).as_bool() && IsWindowVisible(app_hwnd).as_bool() }
+    {
+        hide_window(app_hwnd);
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    let popup =
+        match open_carrier_dropdown(pm_pid, drop_hwnd, grid_hwnd, start_ratio, end_ratio, true) {
+            DropdownOutcome::AlreadyUps => {
+                crate::log::append("auto_ups: row carrier is already UPS");
+                return true;
+            }
+            DropdownOutcome::Opened(p) => p,
+            DropdownOutcome::Failed => return false,
+        };
+
+    if !select_ups_from_popup(pm_pid, popup) {
+        crate::log::append("auto_ups: failed to select UPS row from popup");
         return false;
     }
 
-    // Click the "UPS" row (row 1, immediately beneath the highlighted "Auto-detect" row 0).
-    if let Some(pr) = get_window_rect(popup) {
-        let ups_rel_y = find_ups_row_rel_y(popup, pr);
-        let click_x = pr.left + 45.min(((pr.right - pr.left) / 2).max(10));
-        let click_y = pr.top + ups_rel_y;
-        log_bridge(&format!(
-            "auto_ups: clicking UPS at ({click_x},{click_y}) inside popup ({},{},{}x{})",
-            pr.left,
-            pr.top,
-            pr.right - pr.left,
-            pr.bottom - pr.top
-        ));
-        send_tagged_click(click_x, click_y);
-    } else {
-        send_tagged_key(VK_DOWN);
-        thread::sleep(Duration::from_millis(30));
-        send_tagged_key(VK_RETURN);
-    }
-
-    // Wait for PostalMate's "#32770" "Confirm" warning dialog and click "&Yes" automatically.
+    // Wait for PostalMate's verified "#32770" "Confirm" warning dialog and click "&Yes".
     let mut confirmed = wait_and_accept_ups_confirm_dialog(pm_pid, drop_hwnd, 800);
 
-    // If the popup closed without triggering validation yet, focus TrackingEdit to commit the
-    // cell and check once more for the Confirm dialog.
+    // If the popup closed without triggering validation yet, focus TrackingEdit to commit.
     if !confirmed
         && unsafe { IsWindowEnabled(drop_hwnd).as_bool() }
         && !tracking_edit_hwnd.0.is_null()
@@ -2249,57 +2184,90 @@ fn set_active_row_carrier_to_ups(
         focus_control(drop_hwnd, tracking_edit_hwnd);
         confirmed = wait_and_accept_ups_confirm_dialog(pm_pid, drop_hwnd, 600);
     }
-    log_bridge(&format!("auto_ups: done confirmed={confirmed}"));
-
-    if had_prev {
-        let _ = unsafe { SetCursorPos(prev_cursor.x, prev_cursor.y) };
-    }
-
+    crate::log::append(&format!("auto_ups: done confirmed={confirmed}"));
     true
 }
 
-/// Finds the currently visible `TPopupDataList` (or compatible Delphi dropdown popup) window.
-fn find_visible_grid_popup(pm_pid: u32) -> HWND {
-    if pm_pid == 0 {
-        return HWND(std::ptr::null_mut());
+fn select_ups_from_popup(pm_pid: u32, popup: HWND) -> bool {
+    // Allow TPopupDataList to finish its initial paint before PrintWindow measures Row 0.
+    thread::sleep(Duration::from_millis(25));
+    if unsafe { !IsWindow(popup).as_bool() || !IsWindowVisible(popup).as_bool() } {
+        return false;
     }
-    for h in enum_process_top_windows(pm_pid, true) {
-        let cls = get_class_name(h).to_ascii_lowercase();
-        if cls.contains("popupdatalist")
-            || cls.contains("popuplist")
-            || cls.contains("lookuplistbox")
-            || cls == "combolbox"
-            || cls.contains("dropdown")
-        {
-            return h;
+
+    let wait_popup_closed = |max_ms: u64| -> bool {
+        let deadline = Instant::now() + Duration::from_millis(max_ms);
+        while Instant::now() < deadline {
+            if unsafe { !IsWindow(popup).as_bool() || !IsWindowVisible(popup).as_bool() } {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
         }
-    }
-    HWND(std::ptr::null_mut())
-}
-
-/// Measures the exact vertical center of row 1 (`UPS`) inside `TPopupDataList` by locating
-/// the blue selection highlight of row 0 (`Auto-detect`) via `PrintWindow` + `GetDIBits`.
-/// Falls back cleanly to proportional row height (3/14 of popup height ≈ 35px at 96 DPI).
-fn find_ups_row_rel_y(popup: HWND, popup_rect: RECT) -> i32 {
-    let w = popup_rect.right - popup_rect.left;
-    let h = popup_rect.bottom - popup_rect.top;
-    let fallback = ((h - 2) * 3 / 14).clamp(24, (h - 6).max(24));
-
-    if w < 40 || h < 40 {
-        return fallback;
-    }
-    let Some(bgra) = capture_window_bgra(popup, w, h) else {
-        return fallback;
+        unsafe { !IsWindow(popup).as_bool() || !IsWindowVisible(popup).as_bool() }
     };
 
-    // Scan vertical slice x=10..min(80, w-20) to detect Windows selection blue (#0078D7)
-    // of the top highlighted "Auto-detect" row.
+    if let Some(pr) = get_window_rect(popup) {
+        let pw = (pr.right - pr.left).max(1);
+        let ph = (pr.bottom - pr.top).max(1);
+        let ups_rel_y = find_ups_row_rel_y(popup, pr);
+        let rel_x = 45.min((pw / 2).max(10));
+
+        crate::log::append(&format!(
+            "auto_ups: selecting UPS at rel=({rel_x},{ups_rel_y}) inside popup ({},{},{pw}x{ph})",
+            pr.left, pr.top
+        ));
+
+        // Tier 1: Zero-cursor direct client click on TPopupDataList (converted via ScreenToClient).
+        let mut client_pt = POINT {
+            x: pr.left + rel_x,
+            y: pr.top + ups_rel_y,
+        };
+        if unsafe { ScreenToClient(popup, &mut client_pt).as_bool() }
+            && client_click_hwnd(popup, client_pt.x, client_pt.y, 150)
+            && wait_popup_closed(160)
+        {
+            return true;
+        }
+
+        // Tier 2: Verified occlusion-checked hardware click on TPopupDataList.
+        if let Some(fresh_pr) = get_window_rect(popup) {
+            if verified_hardware_click(
+                pm_pid,
+                popup,
+                fresh_pr.left + rel_x,
+                fresh_pr.top + ups_rel_y,
+            ) && wait_popup_closed(200)
+            {
+                return true;
+            }
+        }
+    }
+
+    // Tier 3: Keyboard fallback ONLY while popup is still visibly open and PostalMate is active.
+    if unsafe { IsWindow(popup).as_bool() && IsWindowVisible(popup).as_bool() }
+        && is_pid_foreground(pm_pid)
+    {
+        send_tagged_key(VK_DOWN);
+        thread::sleep(Duration::from_millis(35));
+        send_tagged_key(VK_RETURN);
+        return wait_popup_closed(200);
+    }
+
+    unsafe { !IsWindow(popup).as_bool() || !IsWindowVisible(popup).as_bool() }
+}
+
+/// Pure detector for row 1 (`UPS`) inside a captured `TPopupDataList` BGRA image by locating
+/// Windows selection blue (`#0078D7`) of row 0 (`Auto-detect`).
+fn find_ups_row_in_bgra(bgra: &[u8], w: i32, h: i32) -> Option<i32> {
+    if w < 40 || h < 40 || bgra.len() < (w * h * 4) as usize {
+        return None;
+    }
     let x_start = 10.min(w - 1);
     let x_end = (w - 22).clamp(x_start + 1, w);
     let mut blue_top: Option<i32> = None;
     let mut blue_bot: Option<i32> = None;
 
-    for y in 0..h.min(60) {
+    for y in 0..h.min(72) {
         let mut blue_px = 0i32;
         for x in x_start..x_end {
             let idx = ((y * w + x) * 4) as usize;
@@ -2322,22 +2290,46 @@ fn find_ups_row_rel_y(popup: HWND, popup_rect: RECT) -> i32 {
 
     if let (Some(t), Some(b)) = (blue_top, blue_bot) {
         let row_h = (b - t + 1).clamp(16, 48);
-        // Row 0 ("Auto-detect") sits near the top (t <= 8); Row 1 ("UPS") is immediately below it!
-        if t <= 8 {
-            return (b + 1 + row_h / 2).min(h - 4);
+        if t <= 10 {
+            return Some((b + 1 + row_h / 2).min(h - 4));
         }
     }
+    None
+}
 
+fn find_ups_row_rel_y(popup: HWND, popup_rect: RECT) -> i32 {
+    let w = popup_rect.right - popup_rect.left;
+    let h = popup_rect.bottom - popup_rect.top;
+    let fallback = ((h - 2) * 3 / 14).clamp(24, (h - 6).max(24));
+
+    for attempt in 0..2 {
+        if let Some(bgra) = capture_window_bgra(popup, w, h) {
+            if let Some(y) = find_ups_row_in_bgra(&bgra, w, h) {
+                return y;
+            }
+        }
+        if attempt == 0 {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
     fallback
 }
 
-/// Polls up to `timeout_ms` for PostalMate's `#32770` `"Confirm"` TaskDialog
-/// (`DirectUIHWND` + `&Yes` + `&No`) that appears when changing a non-1Z row from
-/// `Auto-Detect` to `UPS`, and clicks `&Yes` automatically.
+/// Polls up to `timeout_ms` for PostalMate's `#32770` `"Confirm"` TaskDialog when changing
+/// a non-1Z row from `Auto-Detect` to `UPS`, verifies via UIA that it is NOT a Delete/Close
+/// confirmation, and clicks `&Yes`.
 fn wait_and_accept_ups_confirm_dialog(pm_pid: u32, drop_hwnd: HWND, timeout_ms: u64) -> bool {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
         if let Some((dlg, yes_btn)) = find_ups_confirm_dialog(pm_pid, drop_hwnd) {
+            if let Some(body) = read_dialog_uia_text(dlg) {
+                if !is_ups_confirm_dialog_text(&body) {
+                    crate::log::append(&format!(
+                        "auto_ups: skipped unrelated Confirm dialog: {body}"
+                    ));
+                    return false;
+                }
+            }
             return click_task_dialog_button(dlg, yes_btn);
         }
         thread::sleep(Duration::from_millis(25));
@@ -2348,36 +2340,46 @@ fn wait_and_accept_ups_confirm_dialog(pm_pid: u32, drop_hwnd: HWND, timeout_ms: 
 /// Reliably clicks a Win32 `Button` hosted inside a Windows TaskDialog (`#32770` +
 /// `DirectUIHWND` + `CtrlNotifySink`), even when the dialog is not currently foreground.
 fn click_task_dialog_button(dlg: HWND, btn: HWND) -> bool {
+    let is_closed = || unsafe { !IsWindow(dlg).as_bool() || !IsWindowVisible(dlg).as_bool() };
     let wait_closed = |ms: u64| -> bool {
         let deadline = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < deadline {
-            if unsafe { !IsWindow(dlg).as_bool() || !IsWindowVisible(dlg).as_bool() } {
+            if is_closed() {
                 return true;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        unsafe { !IsWindow(dlg).as_bool() || !IsWindowVisible(dlg).as_bool() }
+        is_closed()
     };
 
-    // Attempt 1: standard BM_CLICK (works immediately when dialog is active).
-    let _ = unsafe { PostMessageW(btn, BM_CLICK, WPARAM(0), LPARAM(0)) };
-    if wait_closed(100) {
+    if is_closed() {
         return true;
     }
 
-    // Attempt 2: direct client-area mouse click messages (works on inactive TaskDialogs).
-    let lp = LPARAM((10 << 16) | 20);
-    let _ = unsafe { PostMessageW(btn, WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), lp) };
-    let _ = unsafe { PostMessageW(btn, WM_LBUTTONUP, WPARAM(0), lp) };
-    if wait_closed(120) {
+    // Attempt 1: standard BM_CLICK.
+    if click_button_hwnd(btn) && wait_closed(100) {
         return true;
+    }
+
+    // Attempt 2: direct client-area click at the button's true center (works when inactive).
+    if !is_closed() {
+        if let Some(cr) = get_client_rect(btn) {
+            let cx = ((cr.right - cr.left) / 2).max(2);
+            let cy = ((cr.bottom - cr.top) / 2).max(2);
+            if client_click_hwnd(btn, cx, cy, 150) && wait_closed(120) {
+                return true;
+            }
+        }
     }
 
     // Attempt 3: briefly activate dialog, send BM_CLICK, and restore previous foreground window.
+    if is_closed() {
+        return true;
+    }
     let prev_fg = unsafe { GetForegroundWindow() };
     bring_window_to_front(dlg);
     thread::sleep(Duration::from_millis(30));
-    let _ = unsafe { PostMessageW(btn, BM_CLICK, WPARAM(0), LPARAM(0)) };
+    let _ = click_button_hwnd(btn);
     let closed = wait_closed(250);
     if !prev_fg.0.is_null() && prev_fg != dlg && unsafe { IsWindow(prev_fg).as_bool() } {
         bring_window_to_front(prev_fg);
@@ -2386,7 +2388,6 @@ fn click_task_dialog_button(dlg: HWND, btn: HWND) -> bool {
 }
 
 fn find_ups_confirm_dialog(pm_pid: u32, drop_hwnd: HWND) -> Option<(HWND, HWND)> {
-    // Safety: this Confirm dialog is always modal over TFormDropOff, disabling it.
     if unsafe { IsWindowEnabled(drop_hwnd).as_bool() } {
         return None;
     }
@@ -2395,14 +2396,10 @@ fn find_ups_confirm_dialog(pm_pid: u32, drop_hwnd: HWND) -> Option<(HWND, HWND)>
         if h == drop_hwnd {
             break;
         }
-        if unsafe { !IsWindowEnabled(h).as_bool() } {
+        if unsafe { !IsWindowEnabled(h).as_bool() } || get_class_name(h) != "#32770" {
             continue;
         }
-        if get_class_name(h) != "#32770" {
-            continue;
-        }
-        let title = normalize_caption(&get_window_text_safe(h));
-        if !title.eq_ignore_ascii_case("Confirm") {
+        if !normalize_caption(&get_window_text_safe(h)).eq_ignore_ascii_case("Confirm") {
             continue;
         }
 
@@ -2434,221 +2431,8 @@ fn find_ups_confirm_dialog(pm_pid: u32, drop_hwnd: HWND) -> Option<(HWND, HWND)>
     None
 }
 
-fn send_tagged_alt_down() {
-    unsafe {
-        let inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_MENU,
-                        dwExtraInfo: SYNTHETIC_TAG,
-                        ..zeroed()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_DOWN,
-                        dwFlags: KEYEVENTF_EXTENDEDKEY,
-                        dwExtraInfo: SYNTHETIC_TAG,
-                        ..zeroed()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_DOWN,
-                        dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
-                        dwExtraInfo: SYNTHETIC_TAG,
-                        ..zeroed()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_MENU,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        dwExtraInfo: SYNTHETIC_TAG,
-                        ..zeroed()
-                    },
-                },
-            },
-        ];
-        SendInput(&inputs, size_of::<INPUT>() as i32);
-    }
-}
-
-pub fn hwnd(raw: isize) -> HWND {
-    HWND(raw as *mut std::ffi::c_void)
-}
-
-pub fn get_window_rect(h: HWND) -> Option<RECT> {
-    let mut r = RECT::default();
-    if unsafe { GetWindowRect(h, &mut r).is_ok() } {
-        Some(r)
-    } else {
-        None
-    }
-}
-
-pub fn get_class_name(h: HWND) -> String {
-    let mut buf = [0u16; 256];
-    let len = unsafe { GetClassNameW(h, &mut buf) };
-    if len <= 0 {
-        String::new()
-    } else {
-        String::from_utf16_lossy(&buf[..len as usize])
-    }
-}
-
-fn get_window_text_local(h: HWND) -> String {
-    let mut buf = [0u16; 512];
-    let len = unsafe { GetWindowTextW(h, &mut buf) };
-    if len <= 0 {
-        String::new()
-    } else {
-        String::from_utf16_lossy(&buf[..len as usize])
-    }
-}
-
-/// Timeout-safe cross-process window text reader. Uses `SendMessageTimeoutW` with
-/// `SMTO_ABORTIFHUNG` so closing or starting PostalMate can NEVER stall the low-level
-/// hook thread and cause Windows to silently unhook `WH_KEYBOARD_LL`.
-pub fn get_window_text_safe(h: HWND) -> String {
-    if h.0.is_null() || unsafe { !IsWindow(h).as_bool() } {
-        return String::new();
-    }
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(h, Some(&mut pid));
-    }
-    if pid == std::process::id() {
-        return get_window_text_local(h);
-    }
-    if unsafe { IsHungAppWindow(h).as_bool() } {
-        return String::new();
-    }
-    let mut buf = [0u16; 512];
-    let mut copied: usize = 0;
-    let res = unsafe {
-        SendMessageTimeoutW(
-            h,
-            WM_GETTEXT,
-            WPARAM(buf.len()),
-            LPARAM(buf.as_mut_ptr() as isize),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            CROSS_PROC_TIMEOUT_MS,
-            Some(&mut copied),
-        )
-    };
-    if res.0 == 0 || copied == 0 {
-        String::new()
-    } else {
-        let n = copied.min(buf.len().saturating_sub(1));
-        String::from_utf16_lossy(&buf[..n])
-    }
-}
-
-fn send_msg_timeout(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<usize> {
-    if h.0.is_null() || unsafe { !IsWindow(h).as_bool() || IsHungAppWindow(h).as_bool() } {
-        return None;
-    }
-    let mut out: usize = 0;
-    let res = unsafe {
-        SendMessageTimeoutW(
-            h,
-            msg,
-            wp,
-            lp,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            CROSS_PROC_TIMEOUT_MS,
-            Some(&mut out),
-        )
-    };
-    (res.0 != 0).then_some(out)
-}
-
-fn is_checkbox_checked_safe(h: HWND) -> bool {
-    if h.0.is_null() || unsafe { !IsWindow(h).as_bool() || IsHungAppWindow(h).as_bool() } {
-        return false;
-    }
-    let mut state: usize = 0;
-    let res = unsafe {
-        SendMessageTimeoutW(
-            h,
-            BM_GETCHECK,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            CROSS_PROC_TIMEOUT_MS,
-            Some(&mut state),
-        )
-    };
-    res.0 != 0 && state == BST_CHECKED
-}
-
-fn normalize_caption(raw: &str) -> String {
-    raw.replace('&', "")
-        .replace("\r\n", " ")
-        .replace('\n', " ")
-        .trim()
-        .to_string()
-}
-
-fn enum_process_top_windows(target_pid: u32, visible_only: bool) -> Vec<HWND> {
-    struct Ctx {
-        pid: u32,
-        visible_only: bool,
-        out: Vec<HWND>,
-    }
-    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-        let ctx = &mut *(lp.0 as *mut Ctx);
-        if ctx.visible_only && !IsWindowVisible(h).as_bool() {
-            return BOOL(1);
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid == ctx.pid {
-            ctx.out.push(h);
-        }
-        BOOL(1)
-    }
-    let mut ctx = Ctx {
-        pid: target_pid,
-        visible_only,
-        out: Vec::new(),
-    };
-    let _ = unsafe { EnumWindows(Some(cb), LPARAM((&mut ctx as *mut Ctx) as isize)) };
-    ctx.out
-}
-
-fn enum_child_windows(parent: HWND) -> Vec<HWND> {
-    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-        let out = &mut *(lp.0 as *mut Vec<HWND>);
-        out.push(h);
-        BOOL(1)
-    }
-    let mut out = Vec::new();
-    let _ = unsafe {
-        EnumChildWindows(
-            parent,
-            Some(cb),
-            LPARAM((&mut out as *mut Vec<HWND>) as isize),
-        )
-    };
-    out
-}
-
 /// Translates a `WH_KEYBOARD_LL` virtual key + scan code into its exact Unicode text using
-/// live `GetAsyncKeyState(VK_SHIFT)` and `GetKeyState(VK_CAPITAL)` state (which are always
-/// up-to-date inside a low-level hook, unlike `GetKeyboardState`).
+/// live `GetAsyncKeyState(VK_SHIFT)` and `GetKeyState(VK_CAPITAL)` state.
 pub fn translate_vk_to_string(vk: u32, scan_code: u32) -> Option<String> {
     let mut state = [0u8; 256];
     unsafe {
@@ -2663,7 +2447,6 @@ pub fn translate_vk_to_string(vk: u32, scan_code: u32) -> Option<String> {
         }
         let layout = GetKeyboardLayout(0);
         let mut buf = [0u16; 8];
-        // Flag 0x4 (Windows 10 1607+): do not disturb dead-key keyboard state.
         let count = ToUnicodeEx(vk, scan_code, &state, &mut buf, 0x0004, layout);
         if count > 0 {
             let s = String::from_utf16_lossy(&buf[..count as usize]);
@@ -2689,15 +2472,21 @@ fn can_open_dropoff_from_home(
         && !modal_over_main_ship
 }
 
-/// Helper to create a null-terminated `PCWSTR` pointer cleanly.
-#[allow(dead_code)]
-pub fn as_pcwstr(wide: &[u16]) -> PCWSTR {
-    PCWSTR(wide.as_ptr())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn blank_bgra(w: i32, h: i32, val: u8) -> Vec<u8> {
+        vec![val; (w * h * 4) as usize]
+    }
+
+    fn set_px(bgra: &mut [u8], w: i32, x: i32, y: i32, r: u8, g: u8, b: u8) {
+        let idx = ((y * w + x) * 4) as usize;
+        bgra[idx] = b;
+        bgra[idx + 1] = g;
+        bgra[idx + 2] = r;
+        bgra[idx + 3] = 255;
+    }
 
     #[test]
     fn ignored_auxiliary_classes_cover_tooltips_hints_and_shadows_only() {
@@ -2707,7 +2496,6 @@ mod tests {
         assert!(is_ignored_auxiliary_class("#32768"));
         assert!(is_ignored_auxiliary_class("TBalloonHint"));
 
-        // Real modals must NOT be ignored
         assert!(!is_ignored_auxiliary_class("#32770"));
         assert!(!is_ignored_auxiliary_class("TFormPMReceiptPrintConfirm"));
         assert!(!is_ignored_auxiliary_class("TFormOnlineError"));
@@ -2728,28 +2516,113 @@ mod tests {
     }
 
     #[test]
+    fn ups_confirm_dialog_matcher_accepts_ups_warning_and_rejects_delete_or_discard() {
+        assert!(is_ups_confirm_dialog_text(
+            "Confirm This does not appear to be a valid tracking number for UPS. Continue? Yes No"
+        ));
+        assert!(!is_ups_confirm_dialog_text(
+            "Confirm Are you sure you want to delete this item? Yes No"
+        ));
+        assert!(!is_ups_confirm_dialog_text(
+            "Confirm Discard unsaved drop-off packages? Yes No"
+        ));
+        assert!(!is_ups_confirm_dialog_text(
+            "Confirm Void this UPS shipment? Yes No"
+        ));
+    }
+
+    #[test]
     fn open_dropoff_only_allowed_from_home_screen_never_mid_shipment() {
-        // Home screen visible, no shipment open, no modal -> allowed
         assert!(can_open_dropoff_from_home(
             false, true, 0x1000, false, false
         ));
-
-        // Mid-shipment (TFormMainShip hidden, shipping form visible) -> forbidden
         assert!(!can_open_dropoff_from_home(
             false, false, 0x1000, true, false
         ));
-        // Even if TFormMainShip were visible while a shipping form is open -> forbidden
         assert!(!can_open_dropoff_from_home(
             false, true, 0x1000, true, false
         ));
-        // Modal open over home screen -> forbidden
         assert!(!can_open_dropoff_from_home(
             false, true, 0x1000, false, true
         ));
-        // Already on Drop-Off or no main window -> forbidden
         assert!(!can_open_dropoff_from_home(
             true, true, 0x1000, false, false
         ));
         assert!(!can_open_dropoff_from_home(false, true, 0, false, false));
+    }
+
+    #[test]
+    fn indicator_detector_ignores_gridlines_and_finds_bottom_rows_beyond_340px() {
+        let w = 100;
+        let h = 420;
+        let mut bgra = blank_bgra(w, h, 240);
+
+        // Draw dark horizontal row divider lines every 28px spanning the entire gutter.
+        for row_y in (58..h).step_by(28) {
+            for x in 0..35 {
+                set_px(&mut bgra, w, x, row_y, 30, 30, 30);
+            }
+        }
+
+        // Draw a compact `►` triangle centered at y = 376 (well beyond the old 340px cap!).
+        for dy in -4..=4_i32 {
+            let width = 6 - dy.abs();
+            for dx in 0..width {
+                set_px(&mut bgra, w, 14 + dx, 376 + dy, 0, 0, 0);
+            }
+        }
+
+        let detected = find_indicator_row_in_bgra(&bgra, w, h).expect("should detect triangle");
+        assert!(
+            (detected - 376).abs() <= 1,
+            "expected centroid ~376, got {detected}"
+        );
+    }
+
+    #[test]
+    fn tss_checkbox_classifier_distinguishes_unpainted_unchecked_and_checked() {
+        let w = 120;
+        let h = 28;
+
+        // Completely blank/unpainted frame -> None (must not misread as unchecked!)
+        let blank = blank_bgra(w, h, 255);
+        assert_eq!(classify_tss_checkbox_bgra(&blank, w, h), None);
+        let zeroed = blank_bgra(w, h, 0);
+        assert_eq!(classify_tss_checkbox_bgra(&zeroed, w, h), None);
+
+        // Painted unchecked box: crisp outer border at x=2..22, y=2..22, light interior.
+        let mut unchecked = blank_bgra(w, h, 245);
+        for i in 2..=22 {
+            set_px(&mut unchecked, w, i, 2, 120, 120, 120);
+            set_px(&mut unchecked, w, i, 22, 120, 120, 120);
+            set_px(&mut unchecked, w, 2, i, 120, 120, 120);
+            set_px(&mut unchecked, w, 22, i, 120, 120, 120);
+        }
+        assert_eq!(classify_tss_checkbox_bgra(&unchecked, w, h), Some(false));
+
+        // Checked box: dark checkmark strokes inside x=6..18, y=6..18.
+        let mut checked = unchecked.clone();
+        for k in 0..8 {
+            set_px(&mut checked, w, 7 + k, 12 + (k / 2), 0, 0, 0);
+            set_px(&mut checked, w, 7 + k, 13 + (k / 2), 0, 0, 0);
+            set_px(&mut checked, w, 12 + k, 16 - k, 0, 0, 0);
+            set_px(&mut checked, w, 12 + k, 17 - k, 0, 0, 0);
+        }
+        assert_eq!(classify_tss_checkbox_bgra(&checked, w, h), Some(true));
+    }
+
+    #[test]
+    fn ups_popup_row_detector_finds_row_1_below_blue_auto_detect_highlight() {
+        let w = 210;
+        let h = 163;
+        let mut bgra = blank_bgra(w, h, 255);
+        // Row 0 highlighted in Windows selection blue (#0078D7) at y=2..24 (row_h = 23).
+        for y in 2..=24 {
+            for x in 2..190 {
+                set_px(&mut bgra, w, x, y, 0, 120, 215);
+            }
+        }
+        // Row 1 ("UPS") sits immediately below y=24 -> center around 25 + 11 = 36.
+        assert_eq!(find_ups_row_in_bgra(&bgra, w, h), Some(36));
     }
 }

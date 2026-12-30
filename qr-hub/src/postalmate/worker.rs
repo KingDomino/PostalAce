@@ -5,6 +5,7 @@
 //! restart/hook recovery.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -25,15 +26,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
     PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
     EVENT_OBJECT_SHOW, EVENT_SYSTEM_DIALOGSTART, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
-    WM_TIMER,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+    WM_SYSKEYDOWN, WM_TIMER,
 };
 
 use crate::config::{AppConfig, PostalMateConfig};
+use crate::log;
 use crate::postalmate::bridge::{
-    bring_window_to_front, execute_inject_tracking, find_window_by_title, get_window_rect,
-    hide_window, hwnd, is_grid_popup_open, show_window_and_focus, translate_vk_to_string,
-    DropOffControls, PostalMateBridge, SYNTHETIC_TAG,
+    bring_window_to_front, execute_inject_tracking, find_window_by_title, hide_window,
+    is_grid_popup_open, show_window_and_focus, translate_vk_to_string, DropOffControls,
+    PostalMateBridge,
 };
 use crate::postalmate::cashmate::{cashmate_action_from_vk, CashMateBridge};
 use crate::postalmate::home_hints::{
@@ -62,6 +64,7 @@ use crate::postalmate::update_banner::{
     hide_update_banner, update_update_banner, UpdateBannerWindow, UPDATE_BANNER_HEIGHT,
     UPDATE_BANNER_WIDTH,
 };
+use crate::postalmate::win32_util::{get_window_rect, hwnd, SYNTHETIC_TAG};
 use crate::postalmate::{
     is_streaming_qr_prefix, PostalMateCommand, PostalMateEvent, PostalMateRuntime,
     PostalMateStatus, UpdateBannerVisual,
@@ -72,24 +75,27 @@ const POLL_TIMER_ID: usize = 0x5050_524F; // "PPRO"
 const APP_WINDOW_TITLE: &str = "Postal Pro";
 const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
-fn log_path() -> Option<std::path::PathBuf> {
-    crate::config::config_dir().map(|dir| dir.join("postalpro.log"))
-}
+/// Posted from `WH_KEYBOARD_LL` so Drop-Off / F3 hotkey actions execute on the worker
+/// message pump instead of running `bridge.refresh()` synchronously inside the hook.
+const WM_HOTKEY_ACTION: u32 = WM_APP + 0x32;
+/// Posted when a serialized tracking injection completes so the next queued item starts
+/// immediately and QR Hub's focus grace period refreshes cleanly.
+const WM_INJECT_DONE: u32 = WM_APP + 0x33;
 
-fn log_pm(msg: &str) {
-    if let Some(path) = log_path() {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            use std::io::Write;
-            let _ = writeln!(f, "{msg}");
-        }
-    }
+const HK_RETURN_TO_PM: usize = 1;
+const HK_RECORD_PRINT: usize = 2;
+const HK_RECORD_EMAIL: usize = 3;
+const HK_PM_QR: usize = 4;
+const HK_TOGGLE_RECEIPT: usize = 5;
+const HK_DELETE_ROW: usize = 6;
+const HK_FOCUS_SCAN: usize = 7;
+const HK_CARRIER_MENU: usize = 8;
+const HK_CLOSE_DROPOFF: usize = 9;
+
+struct PendingInject {
+    text: String,
+    set_carrier_ups: bool,
+    stay_in_qr_hub: bool,
 }
 
 struct WorkerState {
@@ -118,6 +124,7 @@ struct WorkerState {
     qr_hub_grace_until: Option<Instant>,
     last_qr_hub_inject_at: Option<Instant>,
     inject_in_progress: Arc<AtomicBool>,
+    pending_injections: VecDeque<PendingInject>,
     pmtools_check_all_busy: Arc<AtomicBool>,
     pmtools_check_all_progress: Arc<CheckAllProgress>,
     pmtools_feedback: Arc<Mutex<Option<(CheckAllVisual, Instant)>>>,
@@ -298,6 +305,109 @@ impl WorkerState {
             .unwrap_or(HWND(std::ptr::null_mut()))
     }
 
+    fn overlay_hwnds(&self) -> [HWND; 5] {
+        [
+            self.hud_hwnd(),
+            self.qr_alias_btn_hwnd(),
+            self.settings_btn_hwnd(),
+            self.update_banner_hwnd(),
+            self.home_hints_hwnd(),
+        ]
+    }
+
+    /// Launches the next queued tracking injection if none is currently running.
+    fn pump_injection_queue(&mut self) {
+        if self.inject_in_progress.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(job) = self.pending_injections.pop_front() else {
+            return;
+        };
+        if !self.config.enabled || !self.config.auto_inject_dropoff {
+            return;
+        }
+
+        if job.stay_in_qr_hub {
+            self.qr_hub_open = true;
+            self.last_qr_hub_inject_at = Some(Instant::now());
+            self.qr_hub_grace_until = Some(Instant::now() + Duration::from_millis(5000));
+        } else if self.qr_hub_open {
+            // Focus is returning to PostalMate Drop-Off after this scan; hide QR Hub cleanly.
+            self.hide_main_window();
+            self.emit(PostalMateEvent::HideWindow);
+        }
+
+        let app_hwnd_raw = self.resolve_app_hwnd().0 as isize;
+        let cfg_clone = self.config.clone();
+        match self.bridge.prepare_dropoff_for_inject() {
+            Ok(controls) => {
+                let busy = Arc::clone(&self.inject_in_progress);
+                busy.store(true, Ordering::SeqCst);
+                let evt_tx = self.evt_tx.clone();
+                let wake_ui = self.wake_ui.clone();
+                let worker_tid = self.worker_tid;
+                let stay = job.stay_in_qr_hub;
+                self.set_hud_msg(if job.set_carrier_ups && cfg_clone.auto_set_ups_carrier {
+                    format!("Injecting {} -> UPS...", job.text)
+                } else {
+                    format!("Injecting {}...", job.text)
+                });
+                thread::spawn(move || {
+                    let res = execute_inject_tracking(
+                        controls,
+                        &job.text,
+                        job.set_carrier_ups,
+                        stay,
+                        app_hwnd_raw,
+                        &cfg_clone,
+                    );
+                    match res {
+                        Ok(msg) => {
+                            log::append(&format!(
+                                "inject_tracking: ok set_carrier_ups={} stay_in_qr_hub={stay}",
+                                job.set_carrier_ups
+                            ));
+                            let _ = evt_tx.send(PostalMateEvent::InjectionResult {
+                                text: job.text,
+                                injected: true,
+                                message: msg,
+                            });
+                        }
+                        Err(err) => {
+                            log::append(&format!("inject_tracking: err={err}"));
+                            let _ = evt_tx.send(PostalMateEvent::InjectionResult {
+                                text: job.text,
+                                injected: false,
+                                message: err,
+                            });
+                        }
+                    }
+                    if let Some(wake) = &wake_ui {
+                        wake();
+                    }
+                    thread::sleep(Duration::from_millis(120));
+                    busy.store(false, Ordering::SeqCst);
+                    unsafe {
+                        let _ = PostThreadMessageW(
+                            worker_tid,
+                            WM_INJECT_DONE,
+                            WPARAM(usize::from(stay)),
+                            LPARAM(0),
+                        );
+                    }
+                });
+            }
+            Err(err) => {
+                log::append(&format!("inject_tracking: err={err}"));
+                self.emit(PostalMateEvent::InjectionResult {
+                    text: job.text,
+                    injected: false,
+                    message: err,
+                });
+            }
+        }
+    }
+
     fn teardown_overlays_and_tray(&mut self) {
         self.tray = None;
         self.hud = None;
@@ -345,7 +455,7 @@ impl WorkerState {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
         }
-        log_pm(&format!(
+        log::append(&format!(
             "hooks reinstalled ({reason}): kb=0x{:X} dlg=0x{:X} show=0x{:X}",
             self.kb_hook.0 as usize, self.dlg_hook.0 as usize, self.show_hook.0 as usize
         ));
@@ -432,6 +542,7 @@ pub fn run(
         qr_hub_grace_until: None,
         last_qr_hub_inject_at: None,
         inject_in_progress: Arc::new(AtomicBool::new(false)),
+        pending_injections: VecDeque::new(),
         pmtools_check_all_busy: Arc::new(AtomicBool::new(false)),
         pmtools_check_all_progress: Arc::new(CheckAllProgress::default()),
         pmtools_feedback: Arc::new(Mutex::new(None)),
@@ -455,7 +566,7 @@ pub fn run(
     });
 
     let timer = unsafe { SetTimer(HWND(std::ptr::null_mut()), POLL_TIMER_ID, 75, None) };
-    log_pm(&format!(
+    log::append(&format!(
         "worker started: timer={timer} kb=0x{:X} dlg=0x{:X} show=0x{:X}",
         kb_hook.0 as usize, dlg_hook.0 as usize, show_hook.0 as usize
     ));
@@ -465,7 +576,6 @@ pub fn run(
 
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0).as_bool() } {
-        // When hWnd is NULL, Win32 SetTimer ignores nIDEvent and returns its own timer ID.
         if msg.message == WM_TIMER && msg.wParam.0 == timer {
             let should_quit = process_tick(&cmd_rx);
             if should_quit {
@@ -479,6 +589,21 @@ pub fn run(
                 _ => None,
             };
             sync_home_hints_immediate(ctrl_override);
+        } else if msg.message == WM_HOTKEY_ACTION {
+            handle_hotkey_action(msg.wParam.0);
+        } else if msg.message == WM_INJECT_DONE {
+            let stayed = msg.wParam.0 != 0;
+            WORKER.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(st) = borrow.as_mut() {
+                        if stayed && st.qr_hub_open {
+                            st.qr_hub_grace_until =
+                                Some(Instant::now() + Duration::from_millis(650));
+                        }
+                        st.pump_injection_queue();
+                    }
+                }
+            });
         } else {
             unsafe {
                 let _ = TranslateMessage(&msg);
@@ -566,9 +691,6 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                 PostalMateCommand::UpdateConfig(cfg) => {
                     st.config = cfg;
                 }
-                PostalMateCommand::RegisterMainWindow(raw) => {
-                    st.app_hwnd = raw;
-                }
                 PostalMateCommand::InjectTracking {
                     text,
                     set_carrier_ups,
@@ -577,71 +699,11 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                     if !st.config.enabled || !st.config.auto_inject_dropoff {
                         continue;
                     }
-                    if stay_in_qr_hub {
-                        st.qr_hub_open = true;
-                        st.last_qr_hub_inject_at = Some(Instant::now());
-                        // Grace period covers async UPS dropdown + Confirm + immediate OnlineError.
-                        st.qr_hub_grace_until = Some(Instant::now() + Duration::from_millis(3500));
-                    }
-                    let app_hwnd_raw = st.resolve_app_hwnd().0 as isize;
-                    let cfg_clone = st.config.clone();
-                    match st.bridge.prepare_dropoff_for_inject() {
-                        Ok(controls) => {
-                            let busy = Arc::clone(&st.inject_in_progress);
-                            busy.store(true, Ordering::SeqCst);
-                            let evt_tx = st.evt_tx.clone();
-                            let wake_ui = st.wake_ui.clone();
-                            st.set_hud_msg(if set_carrier_ups && cfg_clone.auto_set_ups_carrier {
-                                format!("Injecting {text} -> UPS...")
-                            } else {
-                                format!("Injecting {text}...")
-                            });
-                            thread::spawn(move || {
-                                let res = execute_inject_tracking(
-                                    controls,
-                                    &text,
-                                    set_carrier_ups,
-                                    stay_in_qr_hub,
-                                    app_hwnd_raw,
-                                    &cfg_clone,
-                                );
-                                match res {
-                                    Ok(msg) => {
-                                        log_pm(&format!(
-                                            "inject_tracking: ok set_carrier_ups={set_carrier_ups} stay_in_qr_hub={stay_in_qr_hub}"
-                                        ));
-                                        let _ = evt_tx.send(PostalMateEvent::InjectionResult {
-                                            text,
-                                            injected: true,
-                                            message: msg,
-                                        });
-                                    }
-                                    Err(err) => {
-                                        log_pm(&format!("inject_tracking: err={err}"));
-                                        let _ = evt_tx.send(PostalMateEvent::InjectionResult {
-                                            text,
-                                            injected: false,
-                                            message: err,
-                                        });
-                                    }
-                                }
-                                if let Some(wake) = &wake_ui {
-                                    wake();
-                                }
-                                // Brief settle after show_window_and_focus before clearing busy flag.
-                                thread::sleep(Duration::from_millis(120));
-                                busy.store(false, Ordering::SeqCst);
-                            });
-                        }
-                        Err(err) => {
-                            log_pm(&format!("inject_tracking: err={err}"));
-                            st.emit(PostalMateEvent::InjectionResult {
-                                text,
-                                injected: false,
-                                message: err,
-                            });
-                        }
-                    }
+                    st.pending_injections.push_back(PendingInject {
+                        text,
+                        set_carrier_ups,
+                        stay_in_qr_hub,
+                    });
                 }
                 PostalMateCommand::DismissQrHubToDropOff => {
                     st.hide_main_window();
@@ -699,6 +761,8 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             }
         }
 
+        st.pump_injection_queue();
+
         // 1b. Enforce hidden-in-tray state if eframe/winit tries to unhide the window after
         //     its initial GL frame when neither Settings nor QR Hub has been summoned.
         if !st.main_window_should_be_visible {
@@ -715,8 +779,6 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             if !st.update_banner_visual.is_visible() {
                 if let Some(updater) = &st.updater {
                     updater.check_background();
-                } else {
-                    st.emit(PostalMateEvent::BackgroundUpdateCheck);
                 }
             }
         }
@@ -767,7 +829,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                     st.persist_and_emit_config();
                 }
                 TrayAction::OpenLog => {
-                    if let Some(path) = log_path() {
+                    if let Some(path) = log::log_path() {
                         if let Some(dir) = path.parent() {
                             let _ = std::fs::create_dir_all(dir);
                         }
@@ -830,10 +892,10 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             let prev = st.last_cm_pid;
             st.last_cm_pid = cm.process_id;
             if cm.process_id == 0 {
-                log_pm(&format!("CashMate closed (prev pid={prev})"));
+                log::append(&format!("CashMate closed (prev pid={prev})"));
                 st.cashmate.reset();
             } else {
-                log_pm(&format!(
+                log::append(&format!(
                     "CashMate detected (pid={} prev={prev})",
                     cm.process_id
                 ));
@@ -844,10 +906,10 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             let prev = st.last_pmtools_pid;
             st.last_pmtools_pid = pmtools.process_id;
             if pmtools.process_id == 0 {
-                log_pm(&format!("PMTools closed (prev pid={prev})"));
+                log::append(&format!("PMTools closed (prev pid={prev})"));
                 st.pmtools.reset();
             } else {
-                log_pm(&format!(
+                log::append(&format!(
                     "PMTools detected (pid={} prev={prev})",
                     pmtools.process_id
                 ));
@@ -860,10 +922,10 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             st.last_pm_pid = c.process_id;
             st.reset_qr_shadow();
             if c.process_id == 0 {
-                log_pm(&format!("PostalMate closed (prev pid={prev})"));
+                log::append(&format!("PostalMate closed (prev pid={prev})"));
                 st.bridge.reset_for_restart();
             } else {
-                log_pm(&format!(
+                log::append(&format!(
                     "PostalMate detected (pid={} prev={prev})",
                     c.process_id
                 ));
@@ -899,16 +961,19 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             if st.qr_hub_open {
                 st.qr_hub_grace_until = Some(Instant::now() + Duration::from_millis(1200));
             }
-            log_pm(&msg);
+            log::append(&msg);
         }
         if let Some(log_msg) = st.bridge.check_and_handle_ship_to_filter(&st.config) {
-            log_pm(log_msg);
+            log::append(log_msg);
         }
 
         // 4b. Ephemeral QR Hub click-off auto-close: whenever QR Hub loses foreground focus,
         //     close it immediately so it never lingers over PostalMate (honoring grace periods
         //     & pending Drop-Off modals).
-        if st.qr_hub_open && !st.inject_in_progress.load(Ordering::SeqCst) {
+        if st.qr_hub_open
+            && !st.inject_in_progress.load(Ordering::SeqCst)
+            && st.pending_injections.is_empty()
+        {
             let in_grace = st
                 .qr_hub_grace_until
                 .is_some_and(|until| Instant::now() < until);
@@ -1023,18 +1088,14 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             && st.update_banner_visual.is_clickable()
         {
             if let Some(version) = st.update_banner_visual.version().map(str::to_string) {
-                log_pm(&format!("update_banner: clicked to install v{version}"));
+                log::append(&format!("update_banner: clicked to install v{version}"));
                 if let Some(updater) = &st.updater {
                     if updater.start_install().is_some() {
                         st.update_banner_visual =
                             UpdateBannerVisual::Downloading { version, pct: None };
                     } else {
-                        log_pm("update_banner: install request ignored (no queued update or already installing)");
+                        log::append("update_banner: install request ignored (no queued update or already installing)");
                     }
-                } else {
-                    st.update_banner_visual =
-                        UpdateBannerVisual::Downloading { version, pct: None };
-                    st.emit(PostalMateEvent::InstallUpdateFromBanner);
                 }
             }
         }
@@ -1067,7 +1128,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                 let res = execute_check_all_packages(grid_hwnd_raw, Arc::clone(&progress));
                 match res {
                     Ok(summary) => {
-                        log_pm(&format!(
+                        log::append(&format!(
                             "pmtools check-all ({pmb_info}): total={} newly_checked={} already={} failed={} diag=[{}]",
                             summary.total,
                             summary.newly_checked,
@@ -1087,7 +1148,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                         }
                     }
                     Err(err) => {
-                        log_pm(&format!("pmtools check-all error: {err}"));
+                        log::append(&format!("pmtools check-all error: {err}"));
                         if let Ok(mut fb) = feedback.lock() {
                             *fb = Some((
                                 CheckAllVisual::Error("Check All Failed".to_string()),
@@ -1113,7 +1174,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             || cur_status.pmtools_running != st.last_status.pmtools_running
             || cur_status.pmtools_checkout_open != st.last_status.pmtools_checkout_open
         {
-            log_pm(&format!(
+            log::append(&format!(
                 "status: pm_running={} dropoff_open={} pm_pid={} pmtools_running={} pmtools_checkout={} pmtools_pid={}",
                 cur_status.postalmate_running,
                 cur_status.dropoff_open,
@@ -1167,13 +1228,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
         }
 
         // 8. Compute overlay placement (SetWindowPos/ShowWindow runs AFTER dropping WORKER borrow!)
-        let overlay_hwnds = [
-            st.hud_hwnd(),
-            st.qr_alias_btn_hwnd(),
-            st.settings_btn_hwnd(),
-            st.update_banner_hwnd(),
-            st.home_hints_hwnd(),
-        ];
+        let overlay_hwnds = st.overlay_hwnds();
         let pm_foreground = st.bridge.is_postalmate_foreground(&overlay_hwnds);
 
         let should_show_settings_btn = st.config.show_other_activities_settings_button
@@ -1747,13 +1802,7 @@ fn sync_home_hints_immediate(ctrl_override: Option<bool>) {
         };
         let st = borrow.as_ref()?;
         st.home_hints.as_ref()?;
-        let overlay_hwnds = [
-            st.hud_hwnd(),
-            st.qr_alias_btn_hwnd(),
-            st.settings_btn_hwnd(),
-            st.update_banner_hwnd(),
-            st.home_hints_hwnd(),
-        ];
+        let overlay_hwnds = st.overlay_hwnds();
         let pm_foreground = st.bridge.is_postalmate_foreground(&overlay_hwnds);
         let cm_foreground = st.cashmate.is_cashmate_foreground(&overlay_hwnds);
         let ctrl_only = ctrl_override.unwrap_or_else(|| {
@@ -1774,6 +1823,40 @@ fn sync_home_hints_immediate(ctrl_override: Option<bool>) {
             update_home_hints(badges);
         }
     }
+}
+
+/// Executes hotkey actions posted from `WH_KEYBOARD_LL` on the worker message pump so
+/// `bridge.refresh()` / cross-process queries never stall the low-level keyboard hook.
+fn handle_hotkey_action(action_id: usize) {
+    WORKER.with(|cell| {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(st) = borrow.as_mut() else {
+            return;
+        };
+        if !st.config.enabled {
+            return;
+        }
+        let msg = match action_id {
+            HK_RETURN_TO_PM => {
+                let _ = st.return_to_postalmate();
+                None
+            }
+            HK_RECORD_PRINT => st.bridge.trigger_record(false),
+            HK_RECORD_EMAIL => st.bridge.trigger_record(true),
+            HK_PM_QR => st.bridge.trigger_pm_qr(),
+            HK_TOGGLE_RECEIPT => st.bridge.toggle_no_receipts(),
+            HK_DELETE_ROW => st.bridge.trigger_delete(),
+            HK_FOCUS_SCAN => st.bridge.focus_tracking_input(),
+            HK_CARRIER_MENU => st.bridge.trigger_carrier_dropdown(&st.config),
+            HK_CLOSE_DROPOFF => st.bridge.trigger_close(),
+            _ => None,
+        };
+        if let Some(m) = msg {
+            st.set_hud_msg(m);
+        }
+    });
 }
 
 fn is_key_down(vk: u16) -> bool {
@@ -1816,7 +1899,7 @@ unsafe extern "system" fn win_event_proc(
                 if st.qr_hub_open {
                     st.qr_hub_grace_until = Some(Instant::now() + Duration::from_millis(1200));
                 }
-                log_pm(&msg);
+                log::append(&msg);
             }
         }
     });
@@ -1933,16 +2016,16 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                 st.reset_qr_shadow();
                 st.hide_main_window();
                 st.emit(PostalMateEvent::HideWindow);
-                return st.return_to_postalmate();
+                let _ = PostThreadMessageW(
+                    st.worker_tid,
+                    WM_HOTKEY_ACTION,
+                    WPARAM(HK_RETURN_TO_PM),
+                    LPARAM(0),
+                );
+                return true;
             }
 
-            let overlay_hwnds = [
-                st.hud_hwnd(),
-                st.qr_alias_btn_hwnd(),
-                st.settings_btn_hwnd(),
-                st.update_banner_hwnd(),
-                st.home_hints_hwnd(),
-            ];
+            let overlay_hwnds = st.overlay_hwnds();
             if !st.bridge.is_postalmate_foreground(&overlay_hwnds) {
                 st.reset_qr_shadow();
                 if st.config.cashmate_shortcuts
@@ -1977,7 +2060,7 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                     if ctrl && !shift && !alt {
                         if let Some(action) = cashmate_action_from_vk(vk) {
                             if st.cashmate.trigger_action(action) {
-                                log_pm(&format!(
+                                log::append(&format!(
                                     "cashmate_nav: {} -> {}",
                                     action.key_label(),
                                     action.display_name()
@@ -2013,7 +2096,7 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                     st.reset_qr_shadow();
                     st.bridge.clear_tracking_edit_async();
                     if !payload.is_empty() {
-                        log_pm(&format!("stream-intercepted QR (len={})", payload.len()));
+                        log::append(&format!("stream-intercepted QR (len={})", payload.len()));
                         st.set_hud_msg("QR captured -> printing & injecting RMA...");
                         st.emit(PostalMateEvent::InterceptedQrScan {
                             raw_payload: payload,
@@ -2062,10 +2145,9 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                 }
 
                 if ctrl && !shift && !alt {
-                    // 1. Ctrl+1..5 switches Home Screen tabs (top row or numpad).
                     if let Some(tab_idx) = tab_index_from_vk(vk) {
                         if st.bridge.select_home_tab(tab_idx) {
-                            log_pm(&format!(
+                            log::append(&format!(
                                 "home_nav: Ctrl+{} -> tab index {tab_idx}",
                                 tab_idx + 1
                             ));
@@ -2073,7 +2155,6 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                         }
                     }
 
-                    // 2. Ctrl+<letter> clicks the matching visible button on the active tab.
                     let active_tab = st.bridge.current.main_active_tab_name.clone();
                     let matched_btn =
                         st.bridge
@@ -2087,7 +2168,7 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                     if let Some((label, caption, btn_raw)) = matched_btn {
                         let is_dropoff = caption.to_ascii_lowercase().contains("drop-off");
                         if st.bridge.click_home_button(btn_raw, is_dropoff) {
-                            log_pm(&format!("home_nav: {label} -> {caption}"));
+                            log::append(&format!("home_nav: {label} -> {caption}"));
                             let _ = PostThreadMessageW(
                                 st.worker_tid,
                                 WM_SYNC_HOME_HINTS,
@@ -2098,12 +2179,11 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                         }
                     }
 
-                    // 3. Ctrl+S on Other Activities opens Postal Pro Settings (when shown).
                     if vk == VK_POSTALPRO_SETTINGS_SHORTCUT
                         && st.config.show_other_activities_settings_button
                         && st.bridge.current.main_other_activities_tab != 0
                     {
-                        log_pm("home_nav: Ctrl+S -> Postal Pro Settings");
+                        log::append("home_nav: Ctrl+S -> Postal Pro Settings");
                         let _ = PostThreadMessageW(
                             st.worker_tid,
                             WM_SYNC_HOME_HINTS,
@@ -2114,14 +2194,13 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                         return true;
                     }
 
-                    // 4. Footer buttons visible across all tabs: Ctrl+O (P.O.S.), Ctrl+H (Help).
                     if vk == 0x4F
                         && st.bridge.current.main_pos_button != 0
                         && st
                             .bridge
                             .click_home_button(st.bridge.current.main_pos_button, false)
                     {
-                        log_pm("home_nav: Ctrl+O -> P.O.S.");
+                        log::append("home_nav: Ctrl+O -> P.O.S.");
                         let _ = PostThreadMessageW(
                             st.worker_tid,
                             WM_SYNC_HOME_HINTS,
@@ -2136,7 +2215,7 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                             .bridge
                             .click_home_button(st.bridge.current.main_help_button, false)
                     {
-                        log_pm("home_nav: Ctrl+H -> Help");
+                        log::append("home_nav: Ctrl+H -> Help");
                         let _ = PostThreadMessageW(
                             st.worker_tid,
                             WM_SYNC_HOME_HINTS,
@@ -2171,7 +2250,7 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                             if st.config.intercept_qr_in_postalmate {
                                 if let Some(raw_payload) = st.bridge.try_intercept_tracking_enter()
                                 {
-                                    log_pm(&format!(
+                                    log::append(&format!(
                                         "enter-intercepted QR (len={})",
                                         raw_payload.len()
                                     ));
@@ -2194,7 +2273,7 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                                 if is_streaming_qr_prefix(&st.qr_shadow_buf) {
                                     st.capturing_qr_stream = true;
                                     st.bridge.clear_tracking_edit_async();
-                                    log_pm(&format!(
+                                    log::append(&format!(
                                         "streaming QR capture armed on prefix len={}",
                                         st.qr_shadow_buf.len()
                                     ));
@@ -2204,74 +2283,42 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                         }
                     }
 
-                    // Ctrl+Enter -> Record & Print immediately
-                    if ctrl && !shift && !alt && vk == VK_RETURN.0 {
-                        if let Some(m) = st.bridge.trigger_record(false) {
-                            st.set_hud_msg(m);
-                        }
-                        return true;
-                    }
-
-                    // Ctrl+Shift+Enter -> Record & SHOW Email popup
-                    if ctrl && shift && !alt && vk == VK_RETURN.0 {
-                        if let Some(m) = st.bridge.trigger_record(true) {
-                            st.set_hud_msg(m);
-                        }
-                        return true;
-                    }
-
-                    // Ctrl+Q -> PostalMate native QR code menu
-                    if ctrl && !shift && !alt && vk == VK_Q.0 {
-                        if let Some(m) = st.bridge.trigger_pm_qr() {
-                            st.set_hud_msg(m);
-                        }
-                        return true;
-                    }
-
-                    // Ctrl+R -> Toggle Yes/No receipts
-                    if ctrl && !shift && !alt && vk == VK_R.0 {
-                        if let Some(m) = st.bridge.toggle_no_receipts() {
-                            st.set_hud_msg(m);
-                        }
-                        return true;
-                    }
-
-                    // Ctrl+D -> Delete selected item
-                    if ctrl && !shift && !alt && vk == VK_D.0 {
-                        if let Some(m) = st.bridge.trigger_delete() {
-                            st.set_hud_msg(m);
-                        }
-                        return true;
-                    }
-
-                    // Ctrl+L or F2 -> Focus tracking scan box
-                    if (ctrl && !shift && !alt && vk == VK_L.0)
+                    // Dispatch Drop-Off hotkeys asynchronously to the worker message pump so
+                    // WH_KEYBOARD_LL never blocks on cross-process refresh() calls.
+                    let hotkey = if ctrl && !shift && !alt && vk == VK_RETURN.0 {
+                        Some(HK_RECORD_PRINT)
+                    } else if ctrl && shift && !alt && vk == VK_RETURN.0 {
+                        Some(HK_RECORD_EMAIL)
+                    } else if ctrl && !shift && !alt && vk == VK_Q.0 {
+                        Some(HK_PM_QR)
+                    } else if ctrl && !shift && !alt && vk == VK_R.0 {
+                        Some(HK_TOGGLE_RECEIPT)
+                    } else if ctrl && !shift && !alt && vk == VK_D.0 {
+                        Some(HK_DELETE_ROW)
+                    } else if (ctrl && !shift && !alt && vk == VK_L.0)
                         || (!ctrl && !shift && !alt && vk == VK_F2.0)
                     {
-                        if let Some(m) = st.bridge.focus_tracking_input() {
-                            st.set_hud_msg(m);
-                        }
-                        return true;
-                    }
-
-                    // F4 -> Open Carrier dropdown on active row
-                    if !ctrl && !shift && !alt && vk == VK_F4.0 {
-                        if let Some(m) = st.bridge.trigger_carrier_dropdown(&st.config) {
-                            st.set_hud_msg(m);
-                        }
-                        return true;
-                    }
-
-                    // Esc -> Close Drop-Off screen (only if no dropdown is open)
-                    if !ctrl
+                        Some(HK_FOCUS_SCAN)
+                    } else if !ctrl && !shift && !alt && vk == VK_F4.0 {
+                        Some(HK_CARRIER_MENU)
+                    } else if !ctrl
                         && !shift
                         && !alt
                         && vk == VK_ESCAPE.0
                         && !is_grid_popup_open(st.bridge.current.process_id)
                     {
-                        if let Some(m) = st.bridge.trigger_close() {
-                            st.set_hud_msg(m);
-                        }
+                        Some(HK_CLOSE_DROPOFF)
+                    } else {
+                        None
+                    };
+
+                    if let Some(action) = hotkey {
+                        let _ = PostThreadMessageW(
+                            st.worker_tid,
+                            WM_HOTKEY_ACTION,
+                            WPARAM(action),
+                            LPARAM(0),
+                        );
                         return true;
                     }
                 }
