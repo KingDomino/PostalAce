@@ -995,7 +995,10 @@ mod win32_impl {
         }
 
         if !quiet {
-            message_box("PostalAce has been uninstalled.", MB_OK | MB_ICONINFORMATION);
+            message_box(
+                "PostalAce has been uninstalled.",
+                MB_OK | MB_ICONINFORMATION,
+            );
         }
     }
 
