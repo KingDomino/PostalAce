@@ -143,8 +143,8 @@ impl PmToolsCheckAllWindow {
     pub fn create() -> Option<Self> {
         let hwnd = unsafe {
             create_overlay_window(
-                "PostalProPmToolsCheckAllClass",
-                "Postal Pro Check All",
+                "PostalAcePmToolsCheckAllClass",
+                "PostalAce Check All",
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 PMTOOLS_BTN_WIDTH,
                 PMTOOLS_BTN_HEIGHT,

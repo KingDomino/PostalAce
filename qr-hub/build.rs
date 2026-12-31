@@ -1,14 +1,14 @@
-const PRODUCT_NAME: &str = "Postal Pro";
-const FILE_DESCRIPTION: &str = "Postal Pro - PostalMate & PMTools Companion";
-const ORIGINAL_FILENAME: &str = "PostalPro.exe";
+const PRODUCT_NAME: &str = "PostalAce";
+const FILE_DESCRIPTION: &str = "PostalAce - PostalMate & PMTools Companion";
+const ORIGINAL_FILENAME: &str = "PostalAce.exe";
 const COMPANY_NAME: &str = "PostalAnnex+";
 
 fn app_manifest(execution_level: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="PostalAnnex.PostalPro" type="win32"/>
-  <description>Postal Pro - PostalMate &amp; PMTools Companion</description>
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="PostalAnnex.PostalAce" type="win32"/>
+  <description>PostalAce - PostalMate &amp; PMTools Companion</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -39,7 +39,7 @@ fn compile_windows_resource() {
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let profile = std::env::var("PROFILE").unwrap_or_default();
     let icon_path = manifest_dir.join("assets").join("icon.ico");
-    // Release builds embed `requireAdministrator` so PostalPro can automate elevated PMTools
+    // Release builds embed `requireAdministrator` so PostalAce can automate elevated PMTools
     // without Windows UIPI blocking UI Automation; debug builds stay `asInvoker` so `cargo test`
     // can execute the binary test harness in a standard non-elevated shell.
     let execution_level = if profile == "release" {
@@ -103,7 +103,7 @@ END
     let rc_path = out_dir.join("app.rc");
     std::fs::write(&rc_path, rc_contents).expect("failed to write Windows .rc file");
 
-    // Link ONLY into the `PostalPro` binary (not unit-test harnesses, which must stay
+    // Link ONLY into the `PostalAce` binary (not unit-test harnesses, which must stay
     // runnable without UAC elevation during `cargo test` and CI).
     if target_env == "gnu" {
         let Some(windres) = find_on_path("llvm-windres")
@@ -124,7 +124,7 @@ END
             .status()
             .expect("failed to execute windres");
         assert!(status.success(), "windres failed with status: {status}");
-        println!("cargo:rustc-link-arg-bin=PostalPro={}", obj_path.display());
+        println!("cargo:rustc-link-arg-bin=PostalAce={}", obj_path.display());
     } else {
         // MSVC target (native Windows CI or cross-compile): compile .rc -> .res via rc.exe or llvm-rc.
         let res_path = out_dir.join("app.res");
@@ -143,11 +143,11 @@ END
             cmd.arg("/fo").arg(&res_path).arg(&rc_path);
             let status = cmd.status().expect("failed to execute rc");
             assert!(status.success(), "rc failed with status: {status}");
-            println!("cargo:rustc-link-arg-bin=PostalPro={}", res_path.display());
-            println!("cargo:rustc-link-arg-bin=PostalPro=/MANIFEST:EMBED");
-            println!("cargo:rustc-link-arg-bin=PostalPro=/MANIFESTUAC:NO");
+            println!("cargo:rustc-link-arg-bin=PostalAce={}", res_path.display());
+            println!("cargo:rustc-link-arg-bin=PostalAce=/MANIFEST:EMBED");
+            println!("cargo:rustc-link-arg-bin=PostalAce=/MANIFESTUAC:NO");
             println!(
-                "cargo:rustc-link-arg-bin=PostalPro=/MANIFESTINPUT:{}",
+                "cargo:rustc-link-arg-bin=PostalAce=/MANIFESTINPUT:{}",
                 manifest_path.display()
             );
         } else {
@@ -161,10 +161,10 @@ END
                 res.set("OriginalFilename", ORIGINAL_FILENAME);
                 res.set("CompanyName", COMPANY_NAME);
                 res.compile().expect("Failed to compile Windows resource");
-                println!("cargo:rustc-link-arg-bin=PostalPro=/MANIFEST:EMBED");
-                println!("cargo:rustc-link-arg-bin=PostalPro=/MANIFESTUAC:NO");
+                println!("cargo:rustc-link-arg-bin=PostalAce=/MANIFEST:EMBED");
+                println!("cargo:rustc-link-arg-bin=PostalAce=/MANIFESTUAC:NO");
                 println!(
-                    "cargo:rustc-link-arg-bin=PostalPro=/MANIFESTINPUT:{}",
+                    "cargo:rustc-link-arg-bin=PostalAce=/MANIFESTINPUT:{}",
                     manifest_path.display()
                 );
             }

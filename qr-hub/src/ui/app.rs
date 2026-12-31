@@ -14,7 +14,7 @@ use eframe::egui::{
 };
 
 use postal_annex_qr_scanner::clipboard;
-use postal_annex_qr_scanner::config::{AppConfig, LoadedConfig};
+use postal_annex_qr_scanner::config::{config_path, AppConfig, LoadedConfig};
 use postal_annex_qr_scanner::domain::{
     AlertBadge, AppEffect, PrintJob, PrintTrigger, PromptKind, ScanBuffer, ScannerStateMachine,
     ScreenState,
@@ -53,7 +53,7 @@ const PACKING_NOTICE: &str = "Please charge customer for appropriate packing mat
 const UNRECOGNIZED_WARNING: &str =
     "Please check the return location of this QR code before accepting it.";
 const COUNTER_INSTRUCTIONS: [&str; 3] = [
-    "1. Scan QR in PostalMate Drop-Off, or press F3 to open Postal Pro",
+    "1. Scan QR in PostalMate Drop-Off, or press F3 to open PostalAce",
     "2. Label prints automatically to configured printer \u{2014} place on item",
     "3. Extracted RMA / tracking injects straight into PostalMate (Ctrl+V backup)",
 ];
@@ -110,18 +110,18 @@ enum CardAction {
     Reset,
 }
 
-/// Which decoupled UI surface (if any) the Postal Pro window is currently showing.
+/// Which decoupled UI surface (if any) the PostalAce window is currently showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowView {
     /// Quietly running in the system tray — no window visible on screen.
     Hidden,
-    /// Standalone Postal Pro Settings window (opened from Other Activities or system tray).
+    /// Standalone PostalAce Settings window (opened from Other Activities or system tray).
     Settings,
     /// Drop-Off QR Hub scanner window (summoned ONLY from PostalMate's Drop-Off screen).
     QrHub,
 }
 
-/// The Postal Pro companion & QR Hub application.
+/// The PostalAce companion & QR Hub application.
 pub struct ScannerApp {
     pub(super) config: AppConfig,
     window_view: WindowView,
@@ -210,6 +210,14 @@ impl ScannerApp {
         // "What's New?" so any skipped intermediate changelogs remain queued if they update again.
         if !auto_open_whats_new && config.last_seen_version.as_deref() != Some(CURRENT_VERSION) {
             config.last_seen_version = Some(CURRENT_VERSION.to_string());
+            let _ = config.save();
+        } else if had_existing_config
+            && config_warning.is_none()
+            && config_path().is_some_and(|p| !p.exists())
+        {
+            // Persist migrated legacy settings (e.g. from `%APPDATA%\PostalPro\`) into
+            // `%APPDATA%\PostalAce\config.json` right away while keeping `last_seen_version`
+            // intact for pending "What's New?" notes.
             let _ = config.save();
         }
         // Read after the fresh-install write above, so a manual "What's New?" on a fresh
@@ -1838,7 +1846,7 @@ impl eframe::App for ScannerApp {
         self.poll_workers(ctx, now);
 
         // Close-to-tray on Windows: OS-level Alt+F4 / close requests hide the window instead
-        // of terminating Postal Pro. Only Tray -> Exit Postal Pro or Auto-Update sets `allow_exit`.
+        // of terminating PostalAce. Only Tray -> Exit PostalAce or Auto-Update sets `allow_exit`.
         if cfg!(windows)
             && ctx.input(|i| i.viewport().close_requested())
             && !self.allow_exit.load(Ordering::SeqCst)
@@ -1859,9 +1867,9 @@ impl eframe::App for ScannerApp {
             return;
         }
 
-        // Decoupled standalone Postal Pro Settings window (no QR Hub behind it).
+        // Decoupled standalone PostalAce Settings window (no QR Hub behind it).
         if self.window_view == WindowView::Settings {
-            if chrome::show(ctx, "Postal Pro \u{2014} Settings") {
+            if chrome::show(ctx, "PostalAce \u{2014} Settings") {
                 self.hide_to_tray(ctx);
                 return;
             }
@@ -1923,7 +1931,7 @@ impl eframe::App for ScannerApp {
             }
         }
 
-        if chrome::show(ctx, "Postal Pro \u{2014} QR Hub") {
+        if chrome::show(ctx, "PostalAce \u{2014} QR Hub") {
             self.dismiss_qr_hub_to_dropoff(ctx);
             return;
         }
@@ -1988,7 +1996,7 @@ fn footer_label(version: &str, active_printer: Option<&str>) -> String {
         || "No Printer Configured".to_string(),
         |p| format!("Printer: {p}"),
     );
-    format!("Postal Pro v{version}  \u{2022}  {printer}")
+    format!("PostalAce v{version}  \u{2022}  {printer}")
 }
 
 /// Lays out `add` in a horizontally centered column matching the card width.
@@ -2499,14 +2507,14 @@ mod tests {
     }
 
     #[test]
-    fn footer_label_uses_postal_pro_branding() {
+    fn footer_label_uses_postalace_branding() {
         assert_eq!(
             footer_label("0.1.0", None),
-            "Postal Pro v0.1.0  \u{2022}  No Printer Configured"
+            "PostalAce v0.1.0  \u{2022}  No Printer Configured"
         );
         assert_eq!(
             footer_label("0.1.0", Some("Zebra ZD421")),
-            "Postal Pro v0.1.0  \u{2022}  Printer: Zebra ZD421"
+            "PostalAce v0.1.0  \u{2022}  Printer: Zebra ZD421"
         );
     }
 

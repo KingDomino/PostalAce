@@ -2,14 +2,14 @@
 name = "postal-annex-qr-scanner"
 version = "0.1.4-test.1"
 edition = "2021"
-description = "Postal Pro — PostalMate Companion & QR Hub"
+description = "PostalAce — PostalMate Companion & QR Hub"
 
 [lib]
 name = "postal_annex_qr_scanner"
 path = "src/lib.rs"
 
 [[bin]]
-name = "PostalPro"
+name = "PostalAce"
 path = "src/main.rs"
 
 [features]

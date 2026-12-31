@@ -1,5 +1,5 @@
 //! Dedicated Win32 message-pump thread for PostalMate hooks, `SetWinEventHook` dialog
-//! watcher, Drop-Off HUD bar, `"Amazon/UPS QR Codes"` alias button, `"Postal Pro Settings"`
+//! watcher, Drop-Off HUD bar, `"Amazon/UPS QR Codes"` alias button, `"PostalAce Settings"`
 //! button, green in-PostalMate `"Update Available"` banner across all PostalMate screens,
 //! PMTools PIMMS `"Check All"` button, Windows system tray icon, and resilient PostalMate
 //! restart/hook recovery.
@@ -41,7 +41,7 @@ use crate::postalmate::cashmate::{cashmate_action_from_vk, CashMateBridge};
 use crate::postalmate::home_hints::{
     build_cashmate_hint_badges, build_home_hint_badges, build_passive_home_hint_badge,
     compute_passive_home_hint_rect, hide_home_hints, home_button_shortcut, tab_index_from_vk,
-    update_home_hints, HintBadge, HomeHintsWindow, VK_POSTALPRO_SETTINGS_SHORTCUT,
+    update_home_hints, HintBadge, HomeHintsWindow, VK_POSTALACE_SETTINGS_SHORTCUT,
     WM_SYNC_HOME_HINTS,
 };
 use crate::postalmate::hud::{HudAction, HudState, HudWindow};
@@ -71,8 +71,8 @@ use crate::postalmate::{
 };
 use crate::updater::UpdateController;
 
-const POLL_TIMER_ID: usize = 0x5050_524F; // "PPRO"
-const APP_WINDOW_TITLE: &str = "Postal Pro";
+const POLL_TIMER_ID: usize = 0x5041_4345; // "PACE"
+const APP_WINDOW_TITLE: &str = "PostalAce";
 const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 /// Posted from `WH_KEYBOARD_LL` so Drop-Off / F3 hotkey actions execute on the worker
@@ -685,7 +685,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             return;
         };
 
-        // 1. Drain commands from Postal Pro UI
+        // 1. Drain commands from PostalAce UI
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 PostalMateCommand::UpdateConfig(cfg) => {
@@ -732,7 +732,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                         st.last_notified_update_version = Some(version.clone());
                         if let Some(tray) = &st.tray {
                             tray.show_balloon(
-                                "Postal Pro Update Available",
+                                "PostalAce Update Available",
                                 &format!(
                                     "Version v{version} is ready. Click the green update banner in PostalMate to update."
                                 ),
@@ -743,7 +743,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                 PostalMateCommand::NotifyUpdated { version } => {
                     if let Some(tray) = &st.tray {
                         tray.show_balloon(
-                            "Postal Pro Updated",
+                            "PostalAce Updated",
                             &format!(
                                 "Now running v{version} in the background. Click the tray icon for Settings."
                             ),
@@ -870,14 +870,14 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             if let Some(tray) = &st.tray {
                 tray.update_state(
                     TrayMenuState {
-                        status_line: "Postal Pro \u{2014} Integration Paused".to_string(),
+                        status_line: "PostalAce \u{2014} Integration Paused".to_string(),
                         enabled: false,
                         show_dropoff_hud: st.config.show_dropoff_hud,
                         show_dropoff_qr_alias: st.config.show_dropoff_qr_alias_button,
                         auto_skip_email: st.config.auto_skip_email_receipt,
                         show_pmtools_check_all: st.config.show_pmtools_check_all_button,
                     },
-                    "Postal Pro \u{2014} Paused (click to open)",
+                    "PostalAce \u{2014} Paused (click to open)",
                 );
             }
             return;
@@ -1011,7 +1011,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
                 HudAction::SummonQrHub => {
                     st.summon_main_window(
                         PostalMateEvent::SummonQrHub,
-                        Some("Postal Pro opened (F3)"),
+                        Some("PostalAce opened (F3)"),
                     );
                 }
                 HudAction::PmQr => {
@@ -1070,7 +1070,7 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
             );
         }
 
-        // 6a. Process "Postal Pro Settings" button click on Other Activities tab
+        // 6a. Process "PostalAce Settings" button click on Other Activities tab
         if st
             .settings_btn
             .as_ref()
@@ -1190,28 +1190,28 @@ fn process_tick(cmd_rx: &Receiver<PostalMateCommand>) -> bool {
         if let Some(tray) = &st.tray {
             let (status_line, tip) = if let Some(ver) = st.update_banner_visual.version() {
                 (
-                    format!("Postal Pro \u{2014} Update v{ver} Available"),
-                    "Postal Pro \u{2014} Update available (click green banner or Settings)",
+                    format!("PostalAce \u{2014} Update v{ver} Available"),
+                    "PostalAce \u{2014} Update available (click green banner or Settings)",
                 )
             } else if cur_status.dropoff_open {
                 (
-                    "Postal Pro \u{2014} Active on Drop-Off Screen".to_string(),
-                    "Postal Pro \u{2014} Drop-Off Active (F3 for QR Hub)",
+                    "PostalAce \u{2014} Active on Drop-Off Screen".to_string(),
+                    "PostalAce \u{2014} Drop-Off Active (F3 for QR Hub)",
                 )
             } else if cur_status.pmtools_checkout_open {
                 (
-                    "Postal Pro \u{2014} Active on PMTools Package Check Out".to_string(),
-                    "Postal Pro \u{2014} PMTools PIMMS Check Out Active",
+                    "PostalAce \u{2014} Active on PMTools Package Check Out".to_string(),
+                    "PostalAce \u{2014} PMTools PIMMS Check Out Active",
                 )
             } else if cur_status.postalmate_running || cur_status.pmtools_running {
                 (
-                    "Postal Pro \u{2014} Connected".to_string(),
-                    "Postal Pro \u{2014} Connected (click for Settings)",
+                    "PostalAce \u{2014} Connected".to_string(),
+                    "PostalAce \u{2014} Connected (click for Settings)",
                 )
             } else {
                 (
-                    "Postal Pro \u{2014} Waiting for PostalMate / PMTools...".to_string(),
-                    "Postal Pro \u{2014} Waiting for PostalMate / PMTools...",
+                    "PostalAce \u{2014} Waiting for PostalMate / PMTools...".to_string(),
+                    "PostalAce \u{2014} Waiting for PostalMate / PMTools...",
                 )
             };
             tray.update_state(
@@ -1488,7 +1488,7 @@ fn compute_other_activities_settings_bounds(c: &DropOffControls) -> Option<(i32,
 
 /// Pure layout helper for the green Update Banner on `TFormMainShip` (Home Screen, all tabs):
 /// sits directly below the shipping buttons, immediately to the right of where the
-/// `"Postal Pro Settings"` button sits (zero overlap on Other Activities).
+/// `"PostalAce Settings"` button sits (zero overlap on Other Activities).
 fn compute_home_update_banner_bounds(
     page_rect: RECT,
     is_page_control: bool,
@@ -2179,11 +2179,11 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                         }
                     }
 
-                    if vk == VK_POSTALPRO_SETTINGS_SHORTCUT
+                    if vk == VK_POSTALACE_SETTINGS_SHORTCUT
                         && st.config.show_other_activities_settings_button
                         && st.bridge.current.main_other_activities_tab != 0
                     {
-                        log::append("home_nav: Ctrl+S -> Postal Pro Settings");
+                        log::append("home_nav: Ctrl+S -> PostalAce Settings");
                         let _ = PostThreadMessageW(
                             st.worker_tid,
                             WM_SYNC_HOME_HINTS,

@@ -1,6 +1,6 @@
-//! Persistent application configuration stored in `%APPDATA%\PostalPro\config.json`
-//! (with automatic read fallback to legacy `%APPDATA%\QR Hub\config.json` and
-//! `%APPDATA%\PostalAnnexQRScanner\config.json`).
+//! Persistent application configuration stored in `%APPDATA%\PostalAce\config.json`
+//! (with automatic read fallback to legacy `%APPDATA%\PostalPro\config.json`,
+//! `%APPDATA%\QR Hub\config.json`, and `%APPDATA%\PostalAnnexQRScanner\config.json`).
 
 use std::fs;
 use std::io::Write;
@@ -10,11 +10,16 @@ use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 
 /// Default GitHub repository used for architecture-aware auto-updates.
-pub const DEFAULT_GITHUB_REPO: &str = "KingDomino/PostalPro";
+pub const DEFAULT_GITHUB_REPO: &str = "KingDomino/PostalAce";
+
+/// Previous GitHub repository slug (auto-migrated on load and used as a 404 fallback
+/// before the GitHub repository is renamed).
+pub const LEGACY_POSTAL_PRO_REPO: &str = "KingDomino/PostalPro";
 
 const LEGACY_QR_HUB_REPO: &str = "KingDomino/Postal-Annex-QR-Hub";
 
-const CONFIG_DIR_NAME: &str = "PostalPro";
+const CONFIG_DIR_NAME: &str = "PostalAce";
+const LEGACY_POSTAL_PRO_CONFIG_DIR_NAME: &str = "PostalPro";
 const LEGACY_QR_HUB_CONFIG_DIR_NAME: &str = "QR Hub";
 const LEGACY_CONFIG_DIR_NAME: &str = "PostalAnnexQRScanner";
 const CONFIG_FILENAME: &str = "config.json";
@@ -137,17 +142,26 @@ impl Default for AppConfig {
 }
 
 /// Resolves the platform configuration directory:
-/// - Windows: `%APPDATA%\PostalPro`
-/// - macOS / Linux: standard user config directory + `PostalPro`
+/// - Windows: `%APPDATA%\PostalAce`
+/// - macOS / Linux: standard user config directory + `PostalAce`
 pub fn config_dir() -> Option<PathBuf> {
     BaseDirs::new().map(|b| b.config_dir().join(CONFIG_DIR_NAME))
 }
 
 /// Resolves the platform config file path:
-/// - Windows: `%APPDATA%\PostalPro\config.json`
-/// - macOS / Linux: standard user config directory + `PostalPro/config.json`
+/// - Windows: `%APPDATA%\PostalAce\config.json`
+/// - macOS / Linux: standard user config directory + `PostalAce/config.json`
 pub fn config_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join(CONFIG_FILENAME))
+}
+
+/// Resolves the legacy `%APPDATA%\PostalPro` config directory used prior to the PostalAce rename.
+pub fn legacy_postal_pro_config_dir() -> Option<PathBuf> {
+    BaseDirs::new().map(|b| b.config_dir().join(LEGACY_POSTAL_PRO_CONFIG_DIR_NAME))
+}
+
+fn legacy_postal_pro_config_path() -> Option<PathBuf> {
+    legacy_postal_pro_config_dir().map(|d| d.join(CONFIG_FILENAME))
 }
 
 fn legacy_qr_hub_config_path() -> Option<PathBuf> {
@@ -166,27 +180,31 @@ fn legacy_config_path() -> Option<PathBuf> {
     })
 }
 
+fn migrate_legacy_github_repo(repo: &mut String) {
+    let trimmed = repo.trim();
+    if trimmed.eq_ignore_ascii_case(LEGACY_POSTAL_PRO_REPO)
+        || trimmed.eq_ignore_ascii_case(LEGACY_QR_HUB_REPO)
+    {
+        *repo = DEFAULT_GITHUB_REPO.to_string();
+    }
+}
+
 impl AppConfig {
-    /// Loads configuration from [`config_path`] (or legacy `QR Hub/config.json` /
-    /// `PostalAnnexQRScanner/config.json` if the new path does not exist yet),
-    /// returning `(config, existed_on_disk)`.
+    /// Loads configuration from [`config_path`] (or legacy `PostalPro/config.json`,
+    /// `QR Hub/config.json`, or `PostalAnnexQRScanner/config.json` if the new path
+    /// does not exist yet), returning `(config, existed_on_disk)`.
     pub fn load_with_existing_flag() -> LoadedConfig {
         let primary = config_path();
+        let legacy_postal_pro = legacy_postal_pro_config_path();
         let legacy_qr_hub = legacy_qr_hub_config_path();
         let legacy_oldest = legacy_config_path();
-        let fallback = legacy_qr_hub
+        let fallback = legacy_postal_pro
             .as_deref()
             .filter(|p| p.exists())
+            .or_else(|| legacy_qr_hub.as_deref().filter(|p| p.exists()))
             .or(legacy_oldest.as_deref());
         let mut loaded = Self::load_with_fallback(primary.as_deref(), fallback);
-        if loaded
-            .config
-            .github_repo
-            .trim()
-            .eq_ignore_ascii_case(LEGACY_QR_HUB_REPO)
-        {
-            loaded.config.github_repo = DEFAULT_GITHUB_REPO.to_string();
-        }
+        migrate_legacy_github_repo(&mut loaded.config.github_repo);
         loaded
     }
 
@@ -404,11 +422,26 @@ mod tests {
     }
 
     #[test]
-    fn config_dir_and_path_use_postalpro_folder() {
+    fn config_dir_and_path_use_postalace_folder() {
         let dir = config_dir().expect("config_dir should resolve");
         let path = config_path().expect("config_path should resolve");
-        assert_eq!(dir.file_name().unwrap(), "PostalPro");
+        assert_eq!(dir.file_name().unwrap(), "PostalAce");
         assert_eq!(path, dir.join("config.json"));
+    }
+
+    #[test]
+    fn migrate_legacy_github_repo_updates_known_legacy_slugs_only() {
+        let mut repo = "KingDomino/PostalPro".to_string();
+        migrate_legacy_github_repo(&mut repo);
+        assert_eq!(repo, DEFAULT_GITHUB_REPO);
+
+        let mut qr_repo = "kingdomino/postal-annex-qr-hub".to_string();
+        migrate_legacy_github_repo(&mut qr_repo);
+        assert_eq!(qr_repo, DEFAULT_GITHUB_REPO);
+
+        let mut custom = "CustomOrg/CustomFork".to_string();
+        migrate_legacy_github_repo(&mut custom);
+        assert_eq!(custom, "CustomOrg/CustomFork");
     }
 
     #[test]

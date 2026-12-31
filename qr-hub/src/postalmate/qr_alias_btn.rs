@@ -175,7 +175,7 @@ impl QrAliasButtonWindow {
     pub fn create() -> Option<Self> {
         let hwnd = unsafe {
             create_overlay_window(
-                "PostalProDropOffQrAliasBtnClass",
+                "PostalAceDropOffQrAliasBtnClass",
                 "Amazon/UPS QR Codes",
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 QR_ALIAS_DEFAULT_WIDTH,

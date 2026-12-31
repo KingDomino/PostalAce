@@ -1,5 +1,5 @@
 //! Pure Win32 Windows system tray icon (`Shell_NotifyIconW`) + native popup context menu
-//! for Postal Pro. Runs on the PostalMate Win32 message-pump thread with zero extra crates.
+//! for PostalAce. Runs on the PostalMate Win32 message-pump thread with zero extra crates.
 
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -29,7 +29,7 @@ use crate::icon::render_icon_rgba;
 use crate::wide::to_wide_null;
 
 const WM_TRAYICON: u32 = WM_APP + 0x20;
-pub const WM_POSTALPRO_GRACEFUL_EXIT: u32 = WM_APP + 0x21;
+pub const WM_POSTALACE_GRACEFUL_EXIT: u32 = WM_APP + 0x21;
 const TRAY_ICON_ID: u32 = 1;
 
 const IDM_STATUS: usize = 1001;
@@ -71,7 +71,7 @@ pub struct TrayMenuState {
 impl Default for TrayMenuState {
     fn default() -> Self {
         Self {
-            status_line: "Postal Pro \u{2014} Waiting for PostalMate...".to_string(),
+            status_line: "PostalAce \u{2014} Waiting for PostalMate...".to_string(),
             enabled: true,
             show_dropoff_hud: true,
             show_dropoff_qr_alias: true,
@@ -100,8 +100,8 @@ pub struct TrayIcon {
 
 impl TrayIcon {
     pub fn create() -> Option<Self> {
-        let class_name = to_wide_null("PostalProTrayHostClass");
-        let title = to_wide_null("Postal Pro Tray Host");
+        let class_name = to_wide_null("PostalAceTrayHostClass");
+        let title = to_wide_null("PostalAce Tray Host");
         let taskbar_msg_name = to_wide_null("TaskbarCreated");
 
         unsafe {
@@ -131,9 +131,9 @@ impl TrayIcon {
             )
             .ok()?;
 
-            let hicon = create_postalpro_hicon(32)?;
+            let hicon = create_postalace_hicon(32)?;
             let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr()));
-            let initial_tip = "Postal Pro \u{2014} Running in background (click for Settings)";
+            let initial_tip = "PostalAce \u{2014} Running in background (click for Settings)";
 
             add_notify_icon(hwnd, hicon, initial_tip);
 
@@ -251,9 +251,9 @@ unsafe fn modify_notify_tip(hwnd: HWND, hicon: HICON, tooltip: &str) {
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-/// Builds a crisp Win32 `HICON` directly from our procedural RGBA Postal Pro icon so it
+/// Builds a crisp Win32 `HICON` directly from our procedural RGBA PostalAce icon so it
 /// renders cleanly in the system tray on every Windows build target.
-unsafe fn create_postalpro_hicon(size: u32) -> Option<HICON> {
+unsafe fn create_postalace_hicon(size: u32) -> Option<HICON> {
     let rgba = render_icon_rgba(size);
     if rgba.len() != (size * size * 4) as usize {
         return None;
@@ -325,7 +325,7 @@ unsafe extern "system" fn tray_wnd_proc(
         return LRESULT(0);
     }
 
-    if msg == WM_POSTALPRO_GRACEFUL_EXIT {
+    if msg == WM_POSTALACE_GRACEFUL_EXIT {
         TRAY_RT.with(|cell| {
             if let Ok(mut borrow) = cell.try_borrow_mut() {
                 if let Some(rt) = borrow.as_mut() {
@@ -383,7 +383,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &TrayMenuState) -> Option<TrayAct
     append_item(MF_STRING | MF_GRAYED, IDM_STATUS, &state.status_line);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    append_item(MF_STRING, IDM_SETTINGS, "Postal Pro Settings...");
+    append_item(MF_STRING, IDM_SETTINGS, "PostalAce Settings...");
     let _ = SetMenuDefaultItem(menu, IDM_SETTINGS as u32, 0);
     append_item(MF_STRING, IDM_CHECK_UPDATES, "Check for Updates...");
 
@@ -443,7 +443,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &TrayMenuState) -> Option<TrayAct
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     append_item(MF_STRING, IDM_OPEN_LOG, "Open Diagnostic Log");
-    append_item(MF_STRING, IDM_EXIT, "Exit Postal Pro");
+    append_item(MF_STRING, IDM_EXIT, "Exit PostalAce");
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);

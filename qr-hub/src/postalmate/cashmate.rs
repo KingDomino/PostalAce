@@ -2,7 +2,7 @@
 //! (`TFormMainRegister`).
 //!
 //! Provides lightweight, timeout-safe discovery of the main POS register window and its
-//! footer action buttons (`Ship`, `Mailbox`, `Total`) so Postal Pro can bind `Ctrl+S`,
+//! footer action buttons (`Ship`, `Mailbox`, `Total`) so PostalAce can bind `Ctrl+S`,
 //! `Ctrl+M`, and `Ctrl+Enter` (with hold-`Ctrl` shortcut badge preview) without interfering
 //! with CashMate modal dialogs, tender screens, or text entry.
 

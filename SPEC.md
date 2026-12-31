@@ -1,10 +1,10 @@
-# Postal Pro — PostalMate Companion & QR Hub Specification
+# PostalAce — PostalMate Companion & QR Hub Specification
 
-> **Version:** `v0.1.0` (Unified Native Rust Executable — `PostalPro.exe`)
-> **Repository:** [`KingDomino/PostalPro`](https://github.com/KingDomino/PostalPro)
+> **Version:** `v0.1.4` (Unified Native Rust Executable — `PostalAce.exe`)
+> **Repository:** [`KingDomino/PostalAce`](https://github.com/KingDomino/PostalAce)
 > **Target Environment:** Windows 10/11 (x64 / ARM64), PostalMate v14.8.2.5 (`PM_Win.exe`), CashMate (`Cashmate.exe`), PMTools v18.8.2102, Firebird 3.0.13 SuperServer
 > **Primary Codebase:** `qr-hub/` (Rust + `eframe`/`egui` + Win32 `windows 0.58`)
-> **Legacy Reference Prototype:** `src/` (historical C# .NET Framework 4.8 WinForms/Win32 prototype — superseded by Rust `PostalPro.exe`)
+> **Legacy Reference Prototype:** `src/` (historical C# .NET Framework 4.8 WinForms/Win32 prototype — superseded by Rust `PostalAce.exe`)
 
 ---
 
@@ -83,23 +83,23 @@ All forms run at **Standard (non-elevated)** Windows integrity level (no UAC nee
 
 ---
 
-## 3. Unified Postal Pro v0.1.0 Architecture (`qr-hub/`)
+## 3. Unified PostalAce Architecture (`qr-hub/`)
 
-All PostalMate automation, QR Hub scanning/printing, system tray lifecycle, installer/migration, and SHA-256 GitHub auto-updates are unified into a **single native Rust binary (`PostalPro.exe`)**.
+All PostalMate automation, QR Hub scanning/printing, system tray lifecycle, installer/migration, and SHA-256 GitHub auto-updates are unified into a **single native Rust binary (`PostalAce.exe`)**.
 
 ### 3.1 Application Lifecycle, Branding & Installer
 * **Quiet System Tray Mode (`tray.rs`, `main.rs`, `app.rs`):**
   * Always launches quietly into the Windows system tray (never pops open QR Hub on startup; window initialized off-screen and enforced hidden until summoned).
-  * Single-instance mutex: attempting to launch `PostalPro.exe` while already running displays a clean notice (*"Postal Pro is already running (check your system tray)."*) instead of opening QR Hub or spawning a duplicate process.
-  * Clicking `X` on Settings or QR Hub **never kills Postal Pro** — it hides to tray (only **Tray → Exit Postal Pro** terminates the app).
-  * Left-clicking the tray icon opens **Postal Pro Settings** (QR Hub is decoupled from the tray and only exists on PostalMate's Drop-Off screen).
-* **Self-Installer & Redundant QR Hub Cleanup (`installer.rs`):**
-  * Installs to `%LOCALAPPDATA%\PostalPro\PostalPro.exe`, creates `Postal Pro.lnk`, and registers `HKCU\...\Uninstall\PostalPro`.
-  * Automatically detects and removes legacy standalone **QR Hub** installations (`QR Hub.exe`, `QR-Hub.exe`, `PostalAnnexQRScanner.exe`, `%LOCALAPPDATA%\QR Hub\`, shortcuts, Installed Apps / Run registry entries) while preserving `%APPDATA%\QR Hub\config.json` for automatic config migration.
+  * Single-instance mutex: attempting to launch `PostalAce.exe` while already running displays a clean notice (*"PostalAce is already running (check your system tray)."*) instead of opening QR Hub or spawning a duplicate process.
+  * Clicking `X` on Settings or QR Hub **never kills PostalAce** — it hides to tray (only **Tray → Exit PostalAce** terminates the app).
+  * Left-clicking the tray icon opens **PostalAce Settings** (QR Hub is decoupled from the tray and only exists on PostalMate's Drop-Off screen).
+* **Self-Installer & Legacy Cleanup (`installer.rs`):**
+  * Installs to `%LOCALAPPDATA%\PostalAce\PostalAce.exe`, creates `PostalAce.lnk`, and registers `HKCU\...\Uninstall\PostalAce`.
+  * Automatically detects and removes legacy **PostalPro** and standalone **QR Hub** installations (`PostalPro.exe`, `QR Hub.exe`, `QR-Hub.exe`, `PostalAnnexQRScanner.exe`, `%LOCALAPPDATA%\PostalPro\`, `%LOCALAPPDATA%\QR Hub\`, shortcuts, Installed Apps / Run registry entries) while preserving `%APPDATA%\PostalPro\config.json` and `%APPDATA%\QR Hub\config.json` for automatic config migration.
 * **Config & Auto-Updater (`config.rs`, `updater.rs`, `.github/workflows/`):**
-  * Stores configuration at `%APPDATA%\PostalPro\config.json` (auto-migrating from `%APPDATA%\QR Hub\config.json` and updating `github_repo` to `KingDomino/PostalPro`).
-  * Runtime log at `%APPDATA%\PostalPro\postalpro.log`.
-  * GitHub Releases auto-updater checks `KingDomino/PostalPro` for `PostalPro-windows-x64.exe` / `PostalPro-windows-arm64.exe` with mandatory `checksums.txt` SHA-256 verification.
+  * Stores configuration at `%APPDATA%\PostalAce\config.json` (auto-migrating from `%APPDATA%\PostalPro\config.json` / `%APPDATA%\QR Hub\config.json` and updating `github_repo` to `KingDomino/PostalAce`).
+  * Runtime log at `%APPDATA%\PostalAce\postalace.log`.
+  * GitHub Releases auto-updater checks `KingDomino/PostalAce` (with 404 fallback to `KingDomino/PostalPro`) for `PostalAce-windows-x64.exe` / `PostalAce-windows-arm64.exe` with mandatory `checksums.txt` SHA-256 verification. Releases also publish a byte-identical `PostalPro-windows-x64.exe` compatibility asset so already-deployed PostalPro PCs auto-update and self-migrate into PostalAce seamlessly.
   * Root GitHub Actions workflows: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ### 3.2 PostalMate Module Structure (`qr-hub/src/postalmate/`)
@@ -107,7 +107,7 @@ All PostalMate automation, QR Hub scanning/printing, system tray lifecycle, inst
 * **`bridge.rs`** — Resilient Win32 PostalMate controller:
   * **Close/Reopen Resilience:** Timeout-safe cross-process `SendMessageTimeoutW(..., SMTO_ABORTIFHUNG | SMTO_BLOCK, 50ms)` + `IsHungAppWindow` checks prevent low-level hook eviction when `PM_Win.exe` exits or hangs; multi-PID discovery prefers the PID with active `TForm*` windows; `reset_for_restart()` clears cached HWNDs on PID transitions.
   * **Ship-To Customer Filter Auto-Check (`TFormShipToFindMain`):** One-time per-visit check (~180 ms settle delay) that checks `"Show only records for this customer"` if unchecked (leaving manual unchecking alone afterward and preserving search box focus).
-  * **Other Activities Tab Placement & Home/All-Screen Update Banner (`settings_btn.rs`, `update_banner.rs`):** Tracks `TFormMainShip` → `TPageControl`, `TTabSheet` `"Other Activities"`, and footer `TPanel` to anchor `"Postal Pro Settings"` below the 5 buttons and dock the green `"Update Available"` banner directly beside it below the shipping buttons (plus on `TFormDropOff` and all active shipping screens). Clicking the banner downloads, SHA-256 verifies, replaces `PostalPro.exe`, exits cleanly, and relaunches via `explorer.exe`'s non-elevated shell token with `-Verb RunAs` so Windows prompts for Administrator privileges again.
+  * **Other Activities Tab Placement & Home/All-Screen Update Banner (`settings_btn.rs`, `update_banner.rs`):** Tracks `TFormMainShip` → `TPageControl`, `TTabSheet` `"Other Activities"`, and footer `TPanel` to anchor `"PostalAce Settings"` below the 5 buttons and dock the green `"Update Available"` banner directly beside it below the shipping buttons (plus on `TFormDropOff` and all active shipping screens). Clicking the banner downloads, SHA-256 verifies, replaces `PostalAce.exe`, exits cleanly, and relaunches via `explorer.exe`'s non-elevated shell token with `-Verb RunAs` so Windows prompts for Administrator privileges again.
   * **QR Hub → Drop-Off Injection & Auto-UPS Workflow:**
     1. Injects the copied/extracted code into `TrackingEdit` + clicks `OK`.
     2. For `1Z...` codes: skips carrier override (PostalMate already auto-detects UPS).
@@ -118,8 +118,8 @@ All PostalMate automation, QR Hub scanning/printing, system tray lifecycle, inst
        * `#32770` `"Error"` (`"UPS Access Point™ upload failed..."`, verified via background-thread `IUIAutomation` text match).
     5. Automatically restores QR Hub to the foreground after dismissing the warnings so you can keep scanning consecutive QRs until you close it.
 * **`hud.rs`** — Native Win32 GDI `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` Drop-Off footer HUD bar. Includes **Record + Email**, **QR Hub [F3]**, **PM QR**, **Receipt: PRINT**, **Delete**, **Scan Box**, **Carrier ▾ [F4]**, **No-Email** toggle, and status feedback. (Redundant *Record & Print* button and buggy *1-Click* carrier mouse hook removed; `Ctrl+Enter` and `F4` keybinds preserved.)
-* **`update_banner.rs`** — Native Win32 GDI compact green `"Postal Pro vX.Y.Z Available"` banner shown below the shipping buttons beside Settings on `TFormMainShip` and across all PostalMate screens; clicking downloads, verifies, exits, and relaunches with a UAC admin prompt.
-* **`settings_btn.rs`** — Native Win32 GDI `"Postal Pro Settings"` button rendered in the whitespace below the 5 existing buttons on `TFormMainShip` → `"Other Activities"`.
+* **`update_banner.rs`** — Native Win32 GDI compact green `"PostalAce vX.Y.Z Available"` banner shown below the shipping buttons beside Settings on `TFormMainShip` and across all PostalMate screens; clicking downloads, verifies, exits, and relaunches with a UAC admin prompt.
+* **`settings_btn.rs`** — Native Win32 GDI `"PostalAce Settings"` button rendered in the whitespace below the 5 existing buttons on `TFormMainShip` → `"Other Activities"`.
 * **`tray.rs`** — Native Win32 `Shell_NotifyIconW` tray icon, tooltip, update balloon notifications, and right-click menu.
 * **`worker.rs`** — Dedicated Win32 message-pump thread hosting `WH_KEYBOARD_LL` (no `WH_MOUSE_LL`), `SetWinEventHook(EVENT_SYSTEM_DIALOGSTART / EVENT_OBJECT_SHOW)`, 75 ms polling timer, automatic hook reinstallation on PostalMate PID open/restart, and ephemeral QR Hub focus-loss auto-close.
 
@@ -131,11 +131,11 @@ QR Hub is strictly scoped to PostalMate's Drop-Off screen so it can never clutte
 * **Click-off auto-close:** Clicking anywhere outside QR Hub closes it immediately (while honoring grace periods and modal checks during UPS carrier switching and warning auto-dismissals so QR scans return seamlessly to QR Hub).
 * **Single-click reopen:** `HideWindow` events only reset UI state without queuing delayed `ViewportCommand::Visible(false)` commands, and `summon_main_window` emits before `ShowWindow` so reopening after click-off works cleanly on the first click or `F3`.
 
-### 3.4 Postal Pro Settings UI (`qr-hub/src/ui/settings.rs`)
-Dedicated standalone 3-tab Settings window reachable from **Other Activities → Postal Pro Settings** or by clicking the **Postal Pro** system tray icon:
+### 3.4 PostalAce Settings UI (`qr-hub/src/ui/settings.rs`)
+Dedicated standalone 3-tab Settings window reachable from **Other Activities → PostalAce Settings** or by clicking the **PostalAce** system tray icon:
 1. **PostalMate:** Integration enable/disable, Drop-Off HUD, Drop-Off `'Amazon/UPS QR Codes'` button, Receipt Options auto-skip, Ship-To customer filter auto-check, QR Hub auto-inject & UPS carrier switch, UPS warning auto-dismiss, PMTools Check All button, overlay position reset.
 2. **QR & Printer:** Thermal printer selection, 4×6 label test print, millimeter alignment offsets.
-3. **Updates & App:** Version info, GitHub repository (`KingDomino/PostalPro`), manual update check & SHA-256 one-click update installer, changelog viewer.
+3. **Updates & App:** Version info, GitHub repository (`KingDomino/PostalAce`), manual update check & SHA-256 one-click update installer, changelog viewer.
 
 ### 3.5 Complete Keyboard Shortcut Reference
 
@@ -189,6 +189,6 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\llvm-mingw\bin;$env:P
 cd qr-hub
 cargo test
 cargo build --release
-# Deploy to dist\PostalPro.exe and %LOCALAPPDATA%\PostalPro\PostalPro.exe
+# Deploy to dist\PostalAce.exe and %LOCALAPPDATA%\PostalAce\PostalAce.exe
 ```
 Or run [`build.ps1`](build.ps1) from the repo root. GitHub Actions CI builds `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` release artifacts with `checksums.txt`.

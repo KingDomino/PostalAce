@@ -1,4 +1,4 @@
-name: Deploy PostalPro Website to GitHub Pages
+name: Deploy PostalAce Website to GitHub Pages
 
 on:
   push:

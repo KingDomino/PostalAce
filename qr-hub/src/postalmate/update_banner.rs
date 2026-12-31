@@ -1,5 +1,5 @@
 //! Compact native Win32 GDI `WS_EX_NOACTIVATE` green update banner displayed inside
-//! PostalMate whenever a newer Postal Pro release is available.
+//! PostalMate whenever a newer PostalAce release is available.
 
 use std::cell::RefCell;
 
@@ -136,8 +136,8 @@ impl UpdateBannerWindow {
     pub fn create() -> Option<Self> {
         let hwnd = unsafe {
             create_overlay_window(
-                "PostalProUpdateBannerClass",
-                "Postal Pro Update Banner",
+                "PostalAceUpdateBannerClass",
+                "PostalAce Update Banner",
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 UPDATE_BANNER_WIDTH,
                 UPDATE_BANNER_HEIGHT,
@@ -353,7 +353,7 @@ unsafe fn paint_update_banner(hdc: HDC, w: i32, h: i32, rt: &UpdateBannerRuntime
                     rgb(15, 81, 50),
                     rgb(34, 197, 94),
                     rgb(220, 252, 231),
-                    format!("Postal Pro v{version} Available"),
+                    format!("PostalAce v{version} Available"),
                     "Click to update & restart".to_string(),
                     None,
                 )

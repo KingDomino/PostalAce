@@ -1,7 +1,7 @@
 //! PostalMate (`PM_Win.exe`) integration: direct tracking/RMA injection, automatic UPS
 //! carrier override & warning confirmation for non-1Z QR scans, seamless QR interception
 //! on the Drop-Off scan box, keyboard shortcuts, `F4` carrier dropdown opener, verified
-//! `Receipt Options` (`TFormPMReceiptPrintConfirm`) auto-skip, `F3` Postal Pro summon,
+//! `Receipt Options` (`TFormPMReceiptPrintConfirm`) auto-skip, `F3` PostalAce summon,
 //! green in-PostalMate update banner, Windows system tray icon, and native Win32
 //! `WS_EX_NOACTIVATE` overlays.
 
@@ -84,7 +84,7 @@ impl UpdateBannerVisual {
     }
 }
 
-/// Snapshot of PostalMate & PMTools connection and active screen state for the Postal Pro UI.
+/// Snapshot of PostalMate & PMTools connection and active screen state for the PostalAce UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PostalMateStatus {
     pub postalmate_running: bool,
@@ -94,7 +94,7 @@ pub struct PostalMateStatus {
     pub last_message: Option<String>,
 }
 
-/// Commands sent from the Postal Pro UI thread to the PostalMate Win32 worker thread.
+/// Commands sent from the PostalAce UI thread to the PostalMate Win32 worker thread.
 #[derive(Debug, Clone)]
 pub enum PostalMateCommand {
     UpdateConfig(PostalMateConfig),
@@ -116,7 +116,7 @@ pub enum PostalMateCommand {
     Shutdown,
 }
 
-/// Events emitted by the PostalMate Win32 worker thread back to the Postal Pro UI.
+/// Events emitted by the PostalMate Win32 worker thread back to the PostalAce UI.
 #[derive(Debug, Clone)]
 pub enum PostalMateEvent {
     /// Associate pressed `F3` in PostalMate or clicked **QR Hub [F3]** on the docked HUD.
@@ -125,11 +125,11 @@ pub enum PostalMateEvent {
     HideWindow,
     /// User chose **Settings** from the system tray menu.
     OpenSettings,
-    /// User clicked the **Postal Pro Settings** button on PostalMate's Other Activities tab.
+    /// User clicked the **PostalAce Settings** button on PostalMate's Other Activities tab.
     OpenPostalMateSettings,
     /// User chose **Check for Updates** from the system tray menu.
     CheckForUpdates,
-    /// User chose **Exit Postal Pro** from the system tray menu.
+    /// User chose **Exit PostalAce** from the system tray menu.
     ExitRequested,
     /// An unambiguous return QR (`AFNLFBF|`, `AFNLF|`, `HR|`, `UNPK-`) was scanned
     /// directly inside PostalMate's Drop-Off tracking box and intercepted cleanly.

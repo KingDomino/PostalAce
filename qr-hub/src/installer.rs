@@ -1,12 +1,13 @@
 //! Zero-UAC per-user Windows self-installer, Start Menu / Desktop shortcuts, and uninstaller.
 //!
-//! When a release binary is launched from outside `%LOCALAPPDATA%\PostalPro\`
-//! (for example from Downloads, Desktop, or a redundant `%LOCALAPPDATA%\QR Hub\` /
-//! `%LOCALAPPDATA%\PostalAnnexQRScanner\` installation), [`handle_startup`] installs it
-//! into the canonical per-user directory, creates the Start Menu shortcut, registers
-//! Add/Remove Programs (`HKCU\...\Uninstall\PostalPro`), automatically removes any
-//! redundant QR Hub installation (stopping it if running, deleting its install folder,
-//! shortcuts, and Installed Apps entry while preserving `%APPDATA%\QR Hub\config.json`
+//! When a release binary is launched from outside `%LOCALAPPDATA%\PostalAce\`
+//! (for example from Downloads, Desktop, or a legacy `%LOCALAPPDATA%\PostalPro\`,
+//! `%LOCALAPPDATA%\QR Hub\`, or `%LOCALAPPDATA%\PostalAnnexQRScanner\` installation),
+//! [`handle_startup`] installs it into the canonical per-user directory, creates the
+//! Start Menu shortcut, registers Add/Remove Programs (`HKCU\...\Uninstall\PostalAce`),
+//! automatically removes any legacy PostalPro / QR Hub installation (stopping it if
+//! running, deleting its install folder, shortcuts, and Installed Apps entry while
+//! preserving `%APPDATA%\PostalPro\config.json` and `%APPDATA%\QR Hub\config.json`
 //! for settings migration), launches the installed copy, and asks the caller to exit.
 //! Subsequent auto-updates run `self_replace` in place so all shortcuts remain valid
 //! with zero UAC prompts.
@@ -16,20 +17,31 @@ use std::path::{Path, PathBuf};
 use directories::BaseDirs;
 
 /// Full display name shown in Windows Installed Apps and shortcut tooltips.
-pub const APP_DISPLAY_NAME: &str = "Postal Pro";
+pub const APP_DISPLAY_NAME: &str = "PostalAce";
 /// Shortcut filename placed in Start Menu Programs and optionally on Desktop.
-pub const SHORTCUT_FILENAME: &str = "Postal Pro.lnk";
+pub const SHORTCUT_FILENAME: &str = "PostalAce.lnk";
 /// Directory name under `%LOCALAPPDATA%` holding the installed executable.
-pub const INSTALL_DIR_NAME: &str = "PostalPro";
+pub const INSTALL_DIR_NAME: &str = "PostalAce";
 /// Canonical installed executable filename.
-pub const INSTALLED_EXE_NAME: &str = "PostalPro.exe";
+pub const INSTALLED_EXE_NAME: &str = "PostalAce.exe";
 /// Per-user Uninstall registry subkey under `HKEY_CURRENT_USER`.
 pub const UNINSTALL_REG_SUBKEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PostalPro";
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PostalAce";
 
-/// Redundant QR Hub shortcut filename automatically removed when Postal Pro installs.
+/// Legacy PostalPro shortcut filenames automatically cleaned up when PostalAce installs.
+pub const POSTAL_PRO_SHORTCUT_FILENAME: &str = "Postal Pro.lnk";
+pub const POSTAL_PRO_ALT_SHORTCUT_FILENAME: &str = "PostalPro.lnk";
+/// Legacy PostalPro Uninstall registry subkey automatically removed when PostalAce installs.
+pub const POSTAL_PRO_UNINSTALL_REG_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PostalPro";
+/// Legacy PostalPro directory name under `%LOCALAPPDATA%`.
+pub const POSTAL_PRO_INSTALL_DIR_NAME: &str = "PostalPro";
+/// Legacy PostalPro executable filename.
+pub const POSTAL_PRO_EXE_NAME: &str = "PostalPro.exe";
+
+/// Redundant QR Hub shortcut filename automatically removed when PostalAce installs.
 pub const QR_HUB_SHORTCUT_FILENAME: &str = "QR Hub.lnk";
-/// Redundant QR Hub Uninstall registry subkey automatically removed when Postal Pro installs.
+/// Redundant QR Hub Uninstall registry subkey automatically removed when PostalAce installs.
 pub const QR_HUB_UNINSTALL_REG_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\QRHub";
 /// Redundant QR Hub directory name under `%LOCALAPPDATA%`.
@@ -109,14 +121,24 @@ fn normalize_path_for_cmp(path: &Path) -> String {
     stripped.trim_end_matches('\\').to_ascii_lowercase()
 }
 
-/// Returns the canonical per-user installation directory (`%LOCALAPPDATA%\PostalPro`).
+/// Returns the canonical per-user installation directory (`%LOCALAPPDATA%\PostalAce`).
 pub fn install_dir() -> Option<PathBuf> {
     BaseDirs::new().map(|b| b.data_local_dir().join(INSTALL_DIR_NAME))
 }
 
-/// Returns the canonical installed executable path (`%LOCALAPPDATA%\PostalPro\PostalPro.exe`).
+/// Returns the canonical installed executable path (`%LOCALAPPDATA%\PostalAce\PostalAce.exe`).
 pub fn install_exe_path() -> Option<PathBuf> {
     install_dir().map(|dir| dir.join(INSTALLED_EXE_NAME))
+}
+
+/// Returns the legacy PostalPro installation directory (`%LOCALAPPDATA%\PostalPro`).
+pub fn postal_pro_install_dir() -> Option<PathBuf> {
+    BaseDirs::new().map(|b| b.data_local_dir().join(POSTAL_PRO_INSTALL_DIR_NAME))
+}
+
+/// Returns the legacy PostalPro executable path (`%LOCALAPPDATA%\PostalPro\PostalPro.exe`).
+pub fn postal_pro_install_exe_path() -> Option<PathBuf> {
+    postal_pro_install_dir().map(|dir| dir.join(POSTAL_PRO_EXE_NAME))
 }
 
 /// Returns the redundant standalone QR Hub installation directory (`%LOCALAPPDATA%\QR Hub`).
@@ -140,21 +162,12 @@ pub fn legacy_install_exe_path() -> Option<PathBuf> {
     legacy_install_dir().map(|dir| dir.join(LEGACY_EXE_NAME))
 }
 
-/// Returns `true` if `exe_name` belongs to another running Postal Pro instance
-/// (installed `PostalPro.exe` or a portable/downloaded release binary, including
-/// browser-numbered duplicates like `PostalPro-windows-x64 (1).exe`) that should be
-/// stopped when upgrading from a freshly downloaded executable.
-pub fn is_postalpro_process_name(exe_name: &str) -> bool {
+fn matches_exe_bases(exe_name: &str, bases: &[&str]) -> bool {
     let lower = exe_name.trim().to_ascii_lowercase();
     let Some(stem) = lower.strip_suffix(".exe") else {
         return false;
     };
-    const BASES: [&str; 3] = [
-        "postalpro",
-        "postalpro-windows-x64",
-        "postalpro-windows-arm64",
-    ];
-    BASES.iter().any(|base| {
+    bases.iter().any(|base| {
         if stem == *base {
             return true;
         }
@@ -168,8 +181,32 @@ pub fn is_postalpro_process_name(exe_name: &str) -> bool {
     })
 }
 
+/// Returns `true` if `exe_name` belongs to a legacy PostalPro process (`PostalPro.exe` or a
+/// downloaded `PostalPro-windows-*.exe`, including browser-numbered duplicates like `(1)`).
+pub fn is_legacy_postalpro_process_name(exe_name: &str) -> bool {
+    const BASES: [&str; 3] = [
+        "postalpro",
+        "postalpro-windows-x64",
+        "postalpro-windows-arm64",
+    ];
+    matches_exe_bases(exe_name, &BASES)
+}
+
+/// Returns `true` if `exe_name` belongs to another running PostalAce (or legacy PostalPro)
+/// instance (installed exe or downloaded release binary, including browser-numbered
+/// duplicates like `PostalAce-windows-x64 (1).exe`) that should be stopped when upgrading
+/// from a freshly downloaded executable.
+pub fn is_postalace_process_name(exe_name: &str) -> bool {
+    const BASES: [&str; 3] = [
+        "postalace",
+        "postalace-windows-x64",
+        "postalace-windows-arm64",
+    ];
+    matches_exe_bases(exe_name, &BASES) || is_legacy_postalpro_process_name(exe_name)
+}
+
 /// Returns `true` if `exe_name` belongs to a redundant standalone QR Hub / legacy scanner
-/// executable that should be stopped before Postal Pro deletes its installation folder.
+/// executable that should be stopped before PostalAce deletes its installation folder.
 pub fn is_redundant_qr_hub_process_name(exe_name: &str) -> bool {
     let trimmed = exe_name.trim();
     trimmed.eq_ignore_ascii_case("QR Hub.exe")
@@ -211,9 +248,9 @@ pub fn is_running_from_install_dir() -> bool {
 }
 
 /// Returns `true` when this launch is an external installer/upgrade executable (for example,
-/// a freshly downloaded `PostalPro-windows-x64.exe` from the website) that should stop any
-/// running older Postal Pro instance, replace `%LOCALAPPDATA%\PostalPro\PostalPro.exe`, and
-/// relaunch instead of showing the "already running" notice.
+/// a freshly downloaded `PostalAce-windows-x64.exe` from the website) that should stop any
+/// running older PostalAce / PostalPro instance, replace `%LOCALAPPDATA%\PostalAce\PostalAce.exe`,
+/// and relaunch instead of showing the "already running" notice.
 pub fn should_self_install_upgrade(flags: CliFlags) -> bool {
     if flags.portable || flags.uninstall || is_running_from_install_dir() {
         return false;
@@ -246,7 +283,7 @@ pub fn cleanup_staged_binaries(dir: &Path, exe_name: &str) {
 }
 
 /// Removes leftover update staging/backup binaries beside the currently running executable
-/// (and inside `%LOCALAPPDATA%\PostalPro` if different). Safe to call right after the
+/// (and inside `%LOCALAPPDATA%\PostalAce` if different). Safe to call right after the
 /// single-instance mutex has been acquired so the exiting previous version's `.old.<pid>`
 /// image mapping has already been released by Windows.
 pub fn cleanup_old_binaries_for_current_exe() {
@@ -348,18 +385,21 @@ mod win32_impl {
     };
 
     use super::{
-        install_dir, install_exe_path, is_postalpro_process_name, is_redundant_qr_hub_process_name,
-        is_running_from_install_dir, legacy_install_dir, legacy_install_exe_path, paths_equivalent,
-        qr_hub_install_dir, qr_hub_install_exe_path, remove_redundant_install_dir, CliFlags,
-        StartupAction, APP_DISPLAY_NAME, INSTALLED_EXE_NAME, LEGACY_SHORTCUT_FILENAME,
-        LEGACY_UNINSTALL_REG_SUBKEY, QR_HUB_SHORTCUT_FILENAME, QR_HUB_UNINSTALL_REG_SUBKEY,
+        install_dir, install_exe_path, is_legacy_postalpro_process_name, is_postalace_process_name,
+        is_redundant_qr_hub_process_name, is_running_from_install_dir, legacy_install_dir,
+        legacy_install_exe_path, paths_equivalent, postal_pro_install_dir,
+        postal_pro_install_exe_path, qr_hub_install_dir, qr_hub_install_exe_path,
+        remove_redundant_install_dir, CliFlags, StartupAction, APP_DISPLAY_NAME,
+        INSTALLED_EXE_NAME, LEGACY_SHORTCUT_FILENAME, LEGACY_UNINSTALL_REG_SUBKEY,
+        POSTAL_PRO_ALT_SHORTCUT_FILENAME, POSTAL_PRO_SHORTCUT_FILENAME,
+        POSTAL_PRO_UNINSTALL_REG_SUBKEY, QR_HUB_SHORTCUT_FILENAME, QR_HUB_UNINSTALL_REG_SUBKEY,
         SHORTCUT_FILENAME, UNINSTALL_REG_SUBKEY,
     };
     use crate::config::DEFAULT_GITHUB_REPO;
     use crate::updater::CURRENT_VERSION;
     use crate::wide::to_wide_null;
 
-    const WM_POSTALPRO_GRACEFUL_EXIT: u32 = WM_APP + 0x21;
+    const WM_POSTALACE_GRACEFUL_EXIT: u32 = WM_APP + 0x21;
 
     struct ComGuard {
         should_uninitialize: bool,
@@ -708,15 +748,7 @@ mod win32_impl {
         }
     }
 
-    /// Stops any other running Postal Pro instance (`v0.1.0`, `v0.1.1`, or newer) so a
-    /// freshly downloaded executable from the website can overwrite `%LOCALAPPDATA%\PostalPro\PostalPro.exe`
-    /// and relaunch seamlessly.
-    fn stop_running_postalpro_processes() -> bool {
-        let target_pids = find_other_pids_matching(is_postalpro_process_name);
-        if target_pids.is_empty() {
-            return false;
-        }
-
+    fn signal_tray_graceful_exit_and_stop(target_pids: &[u32]) {
         unsafe extern "system" fn graceful_exit_cb(h: HWND, lp: LPARAM) -> BOOL {
             let pids = &*(lp.0 as *const Vec<u32>);
             let mut pid = 0u32;
@@ -726,26 +758,49 @@ mod win32_impl {
                 let n = GetClassNameW(h, &mut cls_buf);
                 if n > 0 {
                     let cls = String::from_utf16_lossy(&cls_buf[..n as usize]);
-                    if cls == "PostalProTrayHostClass" {
-                        let _ = PostMessageW(h, WM_POSTALPRO_GRACEFUL_EXIT, WPARAM(0), LPARAM(0));
+                    if cls == "PostalAceTrayHostClass" || cls == "PostalProTrayHostClass" {
+                        let _ = PostMessageW(h, WM_POSTALACE_GRACEFUL_EXIT, WPARAM(0), LPARAM(0));
                     }
                 }
             }
             BOOL(1)
         }
+        let pids_vec = target_pids.to_vec();
         unsafe {
             let _ = EnumWindows(
                 Some(graceful_exit_cb),
-                LPARAM((&target_pids as *const Vec<u32>) as isize),
+                LPARAM((&pids_vec as *const Vec<u32>) as isize),
             );
         }
 
-        wait_or_terminate_pids(&target_pids, 800, 2500);
+        wait_or_terminate_pids(target_pids, 800, 2500);
+    }
+
+    /// Stops any other running PostalAce or legacy PostalPro instance so a freshly
+    /// downloaded executable from the website can overwrite `%LOCALAPPDATA%\PostalAce\PostalAce.exe`
+    /// and relaunch seamlessly.
+    fn stop_running_app_processes() -> bool {
+        let target_pids = find_other_pids_matching(is_postalace_process_name);
+        if target_pids.is_empty() {
+            return false;
+        }
+
+        signal_tray_graceful_exit_and_stop(&target_pids);
         log_installer(&format!(
-            "stopped {} running PostalPro process(es) for manual upgrade",
+            "stopped {} running PostalAce/PostalPro process(es) for upgrade",
             target_pids.len()
         ));
         true
+    }
+
+    /// Stops any lingering legacy PostalPro process so `%LOCALAPPDATA%\PostalPro` can be
+    /// removed cleanly after migrating to PostalAce.
+    fn stop_legacy_postalpro_processes() {
+        let target_pids = find_other_pids_matching(is_legacy_postalpro_process_name);
+        if target_pids.is_empty() {
+            return;
+        }
+        signal_tray_graceful_exit_and_stop(&target_pids);
     }
 
     fn install_binary_with_retry(
@@ -799,29 +854,56 @@ mod win32_impl {
         crate::log::append(&format!("installer: {msg}"));
     }
 
-    /// Detects and removes any redundant standalone QR Hub (and legacy v2.0.1
-    /// PostalAnnexQRScanner) installation alongside Postal Pro: stops running QR Hub
-    /// processes, removes Start Menu / Desktop / Startup shortcuts, cleans Installed Apps
-    /// & Run registry entries, and deletes `%LOCALAPPDATA%\QR Hub\` (while preserving
-    /// `%APPDATA%\QR Hub\config.json` so Postal Pro migrates printer calibration cleanly).
-    fn cleanup_legacy_install_artifacts(cur_exe: &Path) {
+    /// Detects and removes any legacy PostalPro, standalone QR Hub, or v2.0.1
+    /// PostalAnnexQRScanner installation alongside PostalAce: stops running legacy
+    /// processes, removes Start Menu / Desktop / Startup shortcuts (migrating an existing
+    /// Desktop shortcut to `PostalAce.lnk` when `migrate_desktop_shortcut` is true), cleans
+    /// Installed Apps & Run registry entries, and deletes legacy `%LOCALAPPDATA%` install
+    /// folders while preserving `%APPDATA%\PostalPro\config.json` and `%APPDATA%\QR Hub\config.json`
+    /// for settings migration.
+    fn cleanup_legacy_install_artifacts(cur_exe: &Path, migrate_desktop_shortcut: bool) {
+        let postal_pro_dir = postal_pro_install_dir();
         let qr_hub_dir = qr_hub_install_dir();
         let legacy_dir = legacy_install_dir();
+        let postal_pro_dir_present = postal_pro_dir.as_deref().is_some_and(Path::exists);
         let qr_hub_dir_present = qr_hub_dir.as_deref().is_some_and(Path::exists);
         let legacy_dir_present = legacy_dir.as_deref().is_some_and(Path::exists);
 
+        let had_legacy_desktop_shortcut = [
+            POSTAL_PRO_SHORTCUT_FILENAME,
+            POSTAL_PRO_ALT_SHORTCUT_FILENAME,
+        ]
+        .iter()
+        .any(|name| desktop_shortcut_path(name).is_ok_and(|p| p.exists()));
+
+        let postal_pro_shortcuts_removed = remove_shortcuts(POSTAL_PRO_SHORTCUT_FILENAME)
+            | remove_shortcuts(POSTAL_PRO_ALT_SHORTCUT_FILENAME);
         let qr_shortcuts_removed = remove_shortcuts(QR_HUB_SHORTCUT_FILENAME);
         let legacy_shortcuts_removed = remove_shortcuts(LEGACY_SHORTCUT_FILENAME);
+
+        if migrate_desktop_shortcut && had_legacy_desktop_shortcut {
+            let _ = create_desktop_shortcut_win();
+        }
+
+        delete_reg_tree(POSTAL_PRO_UNINSTALL_REG_SUBKEY);
         delete_reg_tree(QR_HUB_UNINSTALL_REG_SUBKEY);
         delete_reg_tree(LEGACY_UNINSTALL_REG_SUBKEY);
+        delete_run_reg_value("PostalPro");
+        delete_run_reg_value("Postal Pro");
         delete_run_reg_value("QR Hub");
         delete_run_reg_value("QRHub");
         delete_run_reg_value("PostalAnnexQRScanner");
 
+        if postal_pro_dir_present {
+            stop_legacy_postalpro_processes();
+        }
         if qr_hub_dir_present || legacy_dir_present {
             stop_redundant_qr_hub_processes();
         }
 
+        let postal_pro_dir_removed = postal_pro_dir
+            .as_deref()
+            .is_some_and(|dir| remove_redundant_install_dir(dir, cur_exe));
         let qr_dir_removed = qr_hub_dir
             .as_deref()
             .is_some_and(|dir| remove_redundant_install_dir(dir, cur_exe));
@@ -829,10 +911,15 @@ mod win32_impl {
             .as_deref()
             .is_some_and(|dir| remove_redundant_install_dir(dir, cur_exe));
 
-        if qr_shortcuts_removed || legacy_shortcuts_removed || qr_dir_removed || legacy_dir_removed
+        if postal_pro_shortcuts_removed
+            || postal_pro_dir_removed
+            || qr_shortcuts_removed
+            || legacy_shortcuts_removed
+            || qr_dir_removed
+            || legacy_dir_removed
         {
             log_installer(&format!(
-                "removed redundant QR Hub artifacts (qr_dir={qr_dir_removed}, qr_shortcuts={qr_shortcuts_removed}, legacy_dir={legacy_dir_removed}, legacy_shortcuts={legacy_shortcuts_removed})"
+                "removed legacy install artifacts (postalpro_dir={postal_pro_dir_removed}, postalpro_shortcuts={postal_pro_shortcuts_removed}, qr_dir={qr_dir_removed}, qr_shortcuts={qr_shortcuts_removed}, legacy_dir={legacy_dir_removed}, legacy_shortcuts={legacy_shortcuts_removed})"
             ));
         }
     }
@@ -878,7 +965,7 @@ mod win32_impl {
     fn run_uninstall(quiet: bool) {
         if !quiet
             && message_box(
-                "Uninstall Postal Pro?\n\nYour saved printer and PostalMate settings will be kept.",
+                "Uninstall PostalAce?\n\nYour saved printer and PostalMate settings will be kept.",
                 MB_YESNO | MB_ICONQUESTION,
             ) != IDYES
         {
@@ -886,15 +973,15 @@ mod win32_impl {
         }
 
         let cur_exe = std::env::current_exe().unwrap_or_default();
-        stop_running_postalpro_processes();
+        stop_running_app_processes();
         remove_shortcuts(SHORTCUT_FILENAME);
         delete_reg_tree(UNINSTALL_REG_SUBKEY);
-        cleanup_legacy_install_artifacts(&cur_exe);
+        cleanup_legacy_install_artifacts(&cur_exe, false);
 
         if let Some(dir) = install_dir() {
             cleanup_old_binaries(&dir);
             // Windows cannot remove a directory that is any process's working directory,
-            // and shortcuts launch Postal Pro with the install dir as its CWD.
+            // and shortcuts launch PostalAce with the install dir as its CWD.
             let _ = std::env::set_current_dir(std::env::temp_dir());
             let dest_exe = dir.join(INSTALLED_EXE_NAME);
             if is_running_from_install_dir() {
@@ -908,10 +995,7 @@ mod win32_impl {
         }
 
         if !quiet {
-            message_box(
-                "Postal Pro has been uninstalled.",
-                MB_OK | MB_ICONINFORMATION,
-            );
+            message_box("PostalAce has been uninstalled.", MB_OK | MB_ICONINFORMATION);
         }
     }
 
@@ -939,7 +1023,7 @@ mod win32_impl {
 
         if paths_equivalent(&cur_exe, &dest_exe) {
             cleanup_old_binaries(&dest_dir);
-            cleanup_legacy_install_artifacts(&cur_exe);
+            cleanup_legacy_install_artifacts(&cur_exe, true);
             register_install(&dest_dir, &dest_exe, false);
             return StartupAction::RunApp {
                 just_installed: flags.just_installed,
@@ -947,29 +1031,38 @@ mod win32_impl {
             };
         }
 
-        let from_legacy_install = legacy_install_exe_path()
-            .is_some_and(|legacy_exe| paths_equivalent(&cur_exe, &legacy_exe))
+        let from_legacy_install = postal_pro_install_exe_path()
+            .is_some_and(|pp_exe| paths_equivalent(&cur_exe, &pp_exe))
+            || legacy_install_exe_path()
+                .is_some_and(|legacy_exe| paths_equivalent(&cur_exe, &legacy_exe))
             || qr_hub_install_exe_path().is_some_and(|qr_exe| paths_equivalent(&cur_exe, &qr_exe));
-        let had_existing_postalpro = dest_exe.exists();
+        let had_existing_postalace = dest_exe.exists();
         let is_update_migration =
-            had_existing_postalpro || from_legacy_install || flags.just_updated;
+            had_existing_postalace || from_legacy_install || flags.just_updated;
 
         // Debug builds only self-install when explicitly asked to (`--install`).
         let should_install = !cfg!(debug_assertions) || flags.install;
         if should_install {
-            let stopped_running = stop_running_postalpro_processes();
+            let stopped_running = stop_running_app_processes();
             if stopped_running {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             if install_binary_with_retry(&cur_exe, &dest_dir, &dest_exe).is_ok() {
-                cleanup_legacy_install_artifacts(&cur_exe);
+                cleanup_legacy_install_artifacts(&cur_exe, true);
                 register_install(&dest_dir, &dest_exe, true);
                 let launch_flag = if is_update_migration || stopped_running {
                     "--just-updated"
                 } else {
                     "--just-installed"
                 };
-                if Command::new(&dest_exe).arg(launch_flag).spawn().is_ok() {
+                // Launch with `dest_dir` as CWD so the child never inherits a legacy install
+                // folder lock (e.g. `%LOCALAPPDATA%\PostalPro`) and can delete it cleanly.
+                if Command::new(&dest_exe)
+                    .current_dir(&dest_dir)
+                    .arg(launch_flag)
+                    .spawn()
+                    .is_ok()
+                {
                     return StartupAction::Exit;
                 }
                 return StartupAction::RunApp {
@@ -1035,10 +1128,17 @@ mod tests {
     fn install_exe_path_uses_canonical_directory_and_filename() {
         let exe = install_exe_path().expect("install path should resolve");
         let dir = exe.parent().expect("install dir parent");
-        assert_eq!(exe.file_name().unwrap(), "PostalPro.exe");
-        assert_eq!(dir.file_name().unwrap(), "PostalPro");
-        assert_eq!(APP_DISPLAY_NAME, "Postal Pro");
-        assert_eq!(SHORTCUT_FILENAME, "Postal Pro.lnk");
+        assert_eq!(exe.file_name().unwrap(), "PostalAce.exe");
+        assert_eq!(dir.file_name().unwrap(), "PostalAce");
+        assert_eq!(APP_DISPLAY_NAME, "PostalAce");
+        assert_eq!(SHORTCUT_FILENAME, "PostalAce.lnk");
+
+        let postal_pro = postal_pro_install_exe_path().expect("postalpro path should resolve");
+        assert_eq!(postal_pro.file_name().unwrap(), POSTAL_PRO_EXE_NAME);
+        assert_eq!(
+            postal_pro.parent().unwrap().file_name().unwrap(),
+            POSTAL_PRO_INSTALL_DIR_NAME
+        );
 
         let qr_hub = qr_hub_install_exe_path().expect("qr hub install path should resolve");
         assert_eq!(qr_hub.file_name().unwrap(), QR_HUB_EXE_NAME);
@@ -1056,21 +1156,30 @@ mod tests {
     }
 
     #[test]
-    fn postalpro_process_name_matching_covers_installed_and_downloaded_exes() {
-        assert!(is_postalpro_process_name("PostalPro.exe"));
-        assert!(is_postalpro_process_name("postalpro.exe"));
-        assert!(is_postalpro_process_name("PostalPro (1).exe"));
-        assert!(is_postalpro_process_name("PostalPro-windows-x64.exe"));
-        assert!(is_postalpro_process_name("PostalPro-windows-x64 (1).exe"));
-        assert!(is_postalpro_process_name("PostalPro-windows-arm64.exe"));
-        assert!(is_postalpro_process_name("PostalPro-windows-arm64 (2).exe"));
-        assert!(!is_postalpro_process_name("PostalProHelper.exe"));
-        assert!(!is_postalpro_process_name(
-            "PostalPro-windows-x64 (copy).exe"
+    fn postalace_process_name_matching_covers_current_and_legacy_postalpro_exes() {
+        assert!(is_postalace_process_name("PostalAce.exe"));
+        assert!(is_postalace_process_name("postalace.exe"));
+        assert!(is_postalace_process_name("PostalAce (1).exe"));
+        assert!(is_postalace_process_name("PostalAce-windows-x64.exe"));
+        assert!(is_postalace_process_name("PostalAce-windows-x64 (1).exe"));
+        assert!(is_postalace_process_name("PostalAce-windows-arm64.exe"));
+        assert!(is_postalace_process_name("PostalAce-windows-arm64 (2).exe"));
+        // Also matches legacy PostalPro binaries so upgrades stop them cleanly.
+        assert!(is_postalace_process_name("PostalPro.exe"));
+        assert!(is_postalace_process_name("postalpro.exe"));
+        assert!(is_postalace_process_name("PostalPro (1).exe"));
+        assert!(is_postalace_process_name("PostalPro-windows-x64.exe"));
+        assert!(is_postalace_process_name("PostalPro-windows-x64 (1).exe"));
+        assert!(is_postalace_process_name("PostalPro-windows-arm64.exe"));
+        assert!(is_legacy_postalpro_process_name("PostalPro.exe"));
+        assert!(!is_legacy_postalpro_process_name("PostalAce.exe"));
+        assert!(!is_postalace_process_name("PostalAceHelper.exe"));
+        assert!(!is_postalace_process_name(
+            "PostalAce-windows-x64 (copy).exe"
         ));
-        assert!(!is_postalpro_process_name("PM_Win.exe"));
-        assert!(!is_postalpro_process_name("PMTools.exe"));
-        assert!(!is_postalpro_process_name("QR Hub.exe"));
+        assert!(!is_postalace_process_name("PM_Win.exe"));
+        assert!(!is_postalace_process_name("PMTools.exe"));
+        assert!(!is_postalace_process_name("QR Hub.exe"));
     }
 
     #[test]
@@ -1079,6 +1188,7 @@ mod tests {
         assert!(is_redundant_qr_hub_process_name("qr hub.exe"));
         assert!(is_redundant_qr_hub_process_name("QR-Hub.exe"));
         assert!(is_redundant_qr_hub_process_name("PostalAnnexQRScanner.exe"));
+        assert!(!is_redundant_qr_hub_process_name("PostalAce.exe"));
         assert!(!is_redundant_qr_hub_process_name("PostalPro.exe"));
         assert!(!is_redundant_qr_hub_process_name("PM_Win.exe"));
     }
@@ -1086,23 +1196,23 @@ mod tests {
     #[test]
     fn remove_redundant_install_dir_deletes_only_when_not_running_inside_it() {
         let base = std::env::temp_dir().join(format!(
-            "postalpro_qr_hub_cleanup_test_{}",
+            "postalace_legacy_cleanup_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
-        let qr_dir = base.join("QR Hub");
-        std::fs::create_dir_all(&qr_dir).unwrap();
-        let qr_exe = qr_dir.join("QR Hub.exe");
-        std::fs::write(&qr_exe, b"dummy").unwrap();
+        let legacy_dir = base.join("PostalPro");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_exe = legacy_dir.join("PostalPro.exe");
+        std::fs::write(&legacy_exe, b"dummy").unwrap();
 
         // Must NOT delete if cur_exe is inside the folder itself
-        assert!(!remove_redundant_install_dir(&qr_dir, &qr_exe));
-        assert!(qr_dir.exists());
+        assert!(!remove_redundant_install_dir(&legacy_dir, &legacy_exe));
+        assert!(legacy_dir.exists());
 
-        // Must delete when Postal Pro is running from elsewhere
-        let postalpro_exe = base.join("PostalPro").join("PostalPro.exe");
-        assert!(remove_redundant_install_dir(&qr_dir, &postalpro_exe));
-        assert!(!qr_dir.exists());
+        // Must delete when PostalAce is running from elsewhere
+        let postalace_exe = base.join("PostalAce").join("PostalAce.exe");
+        assert!(remove_redundant_install_dir(&legacy_dir, &postalace_exe));
+        assert!(!legacy_dir.exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1126,18 +1236,18 @@ mod tests {
     #[test]
     fn cleanup_staged_binaries_removes_old_and_new_artifacts_only() {
         let dir = std::env::temp_dir().join(format!(
-            "postalpro_cleanup_staged_test_{}",
+            "postalace_cleanup_staged_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let keep_exe = dir.join("PostalPro.exe");
+        let keep_exe = dir.join("PostalAce.exe");
         let keep_other = dir.join("notes.txt");
-        let rm_old = dir.join("PostalPro.exe.old");
-        let rm_old_pid = dir.join("PostalPro.exe.old.4242");
-        let rm_new = dir.join("PostalPro.exe.new");
-        let rm_new_pid = dir.join("PostalPro.exe.new.4242");
+        let rm_old = dir.join("PostalAce.exe.old");
+        let rm_old_pid = dir.join("PostalAce.exe.old.4242");
+        let rm_new = dir.join("PostalAce.exe.new");
+        let rm_new_pid = dir.join("PostalAce.exe.new.4242");
         for p in [
             &keep_exe,
             &keep_other,
@@ -1149,7 +1259,7 @@ mod tests {
             std::fs::write(p, b"data").unwrap();
         }
 
-        cleanup_staged_binaries(&dir, "PostalPro.exe");
+        cleanup_staged_binaries(&dir, "PostalAce.exe");
 
         assert!(keep_exe.exists());
         assert!(keep_other.exists());

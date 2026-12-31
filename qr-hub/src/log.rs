@@ -1,4 +1,4 @@
-//! Lightweight diagnostic logger appending to `%APPDATA%\PostalPro\postalpro.log`
+//! Lightweight diagnostic logger appending to `%APPDATA%\PostalAce\postalace.log`
 //! with automatic single-backup rotation so long-running counter PCs never grow
 //! an unbounded log file.
 
@@ -6,15 +6,15 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Rotate `postalpro.log` -> `postalpro.log.old` once it exceeds 2 MiB.
+/// Rotate `postalace.log` -> `postalace.log.old` once it exceeds 2 MiB.
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Returns `%APPDATA%\PostalPro\postalpro.log` (or the platform config dir equivalent).
+/// Returns `%APPDATA%\PostalAce\postalace.log` (or the platform config dir equivalent).
 pub fn log_path() -> Option<PathBuf> {
-    crate::config::config_dir().map(|dir| dir.join("postalpro.log"))
+    crate::config::config_dir().map(|dir| dir.join("postalace.log"))
 }
 
-/// Appends one line to `postalpro.log` (best effort; never fails the caller).
+/// Appends one line to `postalace.log` (best effort; never fails the caller).
 pub fn append(msg: &str) {
     let Some(path) = log_path() else {
         return;
@@ -44,17 +44,17 @@ mod tests {
 
     #[test]
     fn rotates_log_when_exceeding_max_bytes() {
-        let dir = std::env::temp_dir().join(format!("postalpro_log_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("postalace_log_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("postalpro.log");
+        let path = dir.join("postalace.log");
 
         append_to(&path, "first-line-of-log", 16);
         assert!(path.exists());
-        assert!(!dir.join("postalpro.log.old").exists());
+        assert!(!dir.join("postalace.log.old").exists());
 
         append_to(&path, "second-line", 16);
         assert_eq!(
-            fs::read_to_string(dir.join("postalpro.log.old"))
+            fs::read_to_string(dir.join("postalace.log.old"))
                 .unwrap()
                 .trim(),
             "first-line-of-log"
