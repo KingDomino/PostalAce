@@ -8,9 +8,9 @@ use eframe::egui;
 use postal_annex_qr_scanner::icon::window_icon_rgba;
 use postal_annex_qr_scanner::installer::{self, parse_cli_flags, StartupAction};
 
-const WINDOW_TITLE: &str = "Postal Pro";
+const WINDOW_TITLE: &str = "PostalAce";
 #[cfg(windows)]
-const SINGLE_INSTANCE_MUTEX: &str = "Local\\PostalPro_Unified_SingleInstance";
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\PostalAce_Unified_SingleInstance";
 
 #[cfg(windows)]
 struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
@@ -33,7 +33,7 @@ fn show_already_running_notice() {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
 
-    let msg = to_wide_null("Postal Pro is already running (check your system tray).");
+    let msg = to_wide_null("PostalAce is already running (check your system tray).");
     let title = to_wide_null(WINDOW_TITLE);
     unsafe {
         let _ = MessageBoxW(
@@ -45,7 +45,7 @@ fn show_already_running_notice() {
     }
 }
 
-/// Acquires a per-user named mutex so only one Postal Pro instance runs at a time.
+/// Acquires a per-user named mutex so only one PostalAce instance runs at a time.
 /// When `wait_for_previous` is true (e.g. immediately after an auto-update restart),
 /// waits briefly for the exiting process to release the mutex before deciding another
 /// instance is already active.
@@ -81,9 +81,9 @@ fn acquire_single_instance(wait_for_previous: bool) -> Option<SingleInstanceGuar
     }
 }
 
-/// Non-intrusively checks whether another Postal Pro instance already owns the mutex
-/// (used before self-installation so double-clicking a downloaded/built exe while Postal
-/// Pro is already running simply shows the "already running" notice).
+/// Non-intrusively checks whether another PostalAce instance already owns the mutex
+/// (used before self-installation so double-clicking a downloaded/built exe while PostalAce
+/// is already running simply shows the "already running" notice).
 #[cfg(windows)]
 fn is_another_instance_running() -> bool {
     use postal_annex_qr_scanner::wide::to_wide_null;

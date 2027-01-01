@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::config::{config_dir, UpdateChannel, DEFAULT_GITHUB_REPO};
+use crate::config::{
+    config_dir, legacy_postal_pro_config_dir, UpdateChannel, DEFAULT_GITHUB_REPO,
+    LEGACY_POSTAL_PRO_REPO,
+};
 use crate::postalmate::UpdateBannerVisual;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -17,7 +20,8 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Embedded release notes for the current version, used as an offline fallback for "What's New?".
 pub const CURRENT_CHANGELOG: &str = "\
-- Overhauled Postal Pro auto-clicking across PostalMate and PMTools: prefers zero-cursor direct control messages, waits for user mouse/modifier keys to clear, blocks occluded clicks, and locks fallback clicks to a single virtual-desktop point so cursor drift can no longer trigger unintended drag or box selections\n\
+- Rebranded to PostalAce with seamless settings, shortcut, and auto-update migration from Postal Pro\n\
+- Overhauled PostalAce auto-clicking across PostalMate and PMTools: prefers zero-cursor direct control messages, waits for user mouse/modifier keys to clear, blocks occluded clicks, and locks fallback clicks to a single virtual-desktop point so cursor drift can no longer trigger unintended drag or box selections\n\
 - Hardened PMTools PIMMS Check All with column-header and scrollbar exclusion, scroll-settled double-click-safe clicks, adaptive check-method selection, and an anti-uncheck guard\n\
 - Improved PostalMate Drop-Off reliability: serialized rapid tracking injections, raised cold-screen ingestion timeout, verified UPS confirm dialog text before accepting, fixed active-row detection below 340 px, fixed reused Delphi dialog auto-skip across multiple transactions, and moved blocking hotkey actions off the low-level keyboard hook\n\
 - Fixed QR Hub's return-focus-after-scan behavior and preserved pending What's New notes when opening Settings from the tray";
@@ -101,10 +105,16 @@ pub struct VersionChangelog {
 }
 
 /// Release asset filename for Windows x86_64 builds.
-pub const ASSET_X64: &str = "PostalPro-windows-x64.exe";
+pub const ASSET_X64: &str = "PostalAce-windows-x64.exe";
 
 /// Release asset filename for Windows ARM64 builds.
-pub const ASSET_ARM64: &str = "PostalPro-windows-arm64.exe";
+pub const ASSET_ARM64: &str = "PostalAce-windows-arm64.exe";
+
+/// Legacy release asset filename for Windows x86_64 builds (fallback during rename transition).
+pub const LEGACY_ASSET_X64: &str = "PostalPro-windows-x64.exe";
+
+/// Legacy release asset filename for Windows ARM64 builds (fallback during rename transition).
+pub const LEGACY_ASSET_ARM64: &str = "PostalPro-windows-arm64.exe";
 
 /// Combined SHA-256 checksum manifest attached to every GitHub Release.
 pub const CHECKSUMS_ASSET: &str = "checksums.txt";
@@ -122,6 +132,18 @@ pub const EXPECTED_ASSET: &str = ASSET_ARM64;
 /// Fallback asset filename for non-x86_64/non-aarch64 targets.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub const EXPECTED_ASSET: &str = ASSET_X64;
+
+/// Legacy release asset filename matching the currently compiled target architecture.
+#[cfg(target_arch = "x86_64")]
+pub const LEGACY_EXPECTED_ASSET: &str = LEGACY_ASSET_X64;
+
+/// Legacy release asset filename matching the currently compiled target architecture.
+#[cfg(target_arch = "aarch64")]
+pub const LEGACY_EXPECTED_ASSET: &str = LEGACY_ASSET_ARM64;
+
+/// Fallback legacy asset filename for non-x86_64/non-aarch64 targets.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub const LEGACY_EXPECTED_ASSET: &str = LEGACY_ASSET_X64;
 
 /// Human-readable label for the current CPU architecture shown in Settings.
 pub fn current_arch_label() -> &'static str {
@@ -215,13 +237,24 @@ pub fn normalize_repo(repo: &str) -> Option<&str> {
     (valid_segment(owner) && valid_segment(name)).then_some(repo)
 }
 
+/// Returns the legacy repository slug to try when `repo` returns HTTP 404, allowing
+/// PostalAce builds to keep auto-updating seamlessly before the GitHub repository is
+/// renamed from `KingDomino/PostalPro` to `KingDomino/PostalAce`.
+pub fn fallback_repo_on_not_found(repo: &str) -> Option<&'static str> {
+    if normalize_repo(repo).is_some_and(|r| r.eq_ignore_ascii_case(DEFAULT_GITHUB_REPO)) {
+        Some(LEGACY_POSTAL_PRO_REPO)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CachedChangelog {
     version: String,
     notes: String,
 }
 
-/// Returns the path where cached update release notes are stored (`%APPDATA%\QR Hub\last-update-notes.json`).
+/// Returns the path where cached update release notes are stored (`%APPDATA%\PostalAce\last-update-notes.json`).
 pub fn cached_changelog_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(CACHED_CHANGELOG_FILENAME))
 }
@@ -233,10 +266,16 @@ pub fn save_cached_changelog(version: &str, notes: &str) -> Result<(), String> {
     save_cached_changelog_to(&path, version, notes)
 }
 
-/// Loads cached release notes for `version` from the default cached changelog path, if they match.
+/// Loads cached release notes for `version` from the default cached changelog path
+/// (falling back to legacy `%APPDATA%\PostalPro\last-update-notes.json`), if they match.
 pub fn load_cached_changelog(version: &str) -> Option<String> {
-    let path = cached_changelog_path()?;
-    load_cached_changelog_from(&path, version)
+    if let Some(path) = cached_changelog_path() {
+        if let Some(notes) = load_cached_changelog_from(&path, version) {
+            return Some(notes);
+        }
+    }
+    let legacy = legacy_postal_pro_config_dir()?.join(CACHED_CHANGELOG_FILENAME);
+    load_cached_changelog_from(&legacy, version)
 }
 
 fn save_cached_changelog_to(path: &Path, version: &str, notes: &str) -> Result<(), String> {
@@ -892,7 +931,7 @@ pub(crate) fn replace_executable_in_place(
     let file_name = exe_path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("PostalPro.exe");
+        .unwrap_or("PostalAce.exe");
     let pid = std::process::id();
     let staged_new = parent.join(format!("{file_name}.new.{pid}"));
     let backup_old = parent.join(format!("{file_name}.old.{pid}"));
@@ -989,12 +1028,25 @@ mod online {
         }
     }
 
+    enum JsonFetchError {
+        NotFound(String),
+        Other(String),
+    }
+
+    impl JsonFetchError {
+        fn into_message(self) -> String {
+            match self {
+                Self::NotFound(msg) | Self::Other(msg) => msg,
+            }
+        }
+    }
+
     fn http_client(timeout: Duration) -> reqwest::Result<reqwest::blocking::Client> {
         reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(timeout)
             .https_only(true)
-            .user_agent(format!("PostalPro/{CURRENT_VERSION}"))
+            .user_agent(format!("PostalAce/{CURRENT_VERSION}"))
             .build()
     }
 
@@ -1027,18 +1079,28 @@ mod online {
         let _ = emit(event);
     }
 
-    /// Fetches and decodes a GitHub API JSON response.
-    fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
+    /// Fetches and decodes a GitHub API JSON response, preserving HTTP 404 distinction for
+    /// seamless repository-rename fallback.
+    fn get_json_checked<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, JsonFetchError> {
         let resp = http_client(Duration::from_secs(15))
-            .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?
+            .map_err(|e| JsonFetchError::Other(format!("Failed to initialize HTTP client: {e}")))?
             .get(url)
             .send()
-            .map_err(|e| format!("Could not reach GitHub Releases: {e}"))?;
+            .map_err(|e| JsonFetchError::Other(format!("Could not reach GitHub Releases: {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(JsonFetchError::NotFound(format!(
+                "GitHub Releases returned HTTP {}",
+                resp.status()
+            )));
+        }
         if !resp.status().is_success() {
-            return Err(format!("GitHub Releases returned HTTP {}", resp.status()));
+            return Err(JsonFetchError::Other(format!(
+                "GitHub Releases returned HTTP {}",
+                resp.status()
+            )));
         }
         resp.json()
-            .map_err(|e| format!("Invalid GitHub release payload: {e}"))
+            .map_err(|e| JsonFetchError::Other(format!("Invalid GitHub release payload: {e}")))
     }
 
     /// Returns `Some(update)` when the newest release on `channel` is newer than this build.
@@ -1052,18 +1114,41 @@ mod online {
         let repo = normalize_repo(repo).ok_or_else(|| {
             "GitHub repository must look like owner/repo (check Settings).".to_string()
         })?;
+        match check_latest_release_from(repo, channel) {
+            Ok(update) => Ok(update),
+            Err(JsonFetchError::NotFound(err)) => {
+                if let Some(fallback) = fallback_repo_on_not_found(repo) {
+                    log_updater(&format!(
+                        "repo {repo} returned 404; falling back to legacy repo {fallback}"
+                    ));
+                    check_latest_release_from(fallback, channel)
+                        .map_err(JsonFetchError::into_message)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err.into_message()),
+        }
+    }
+
+    fn check_latest_release_from(
+        repo: &str,
+        channel: UpdateChannel,
+    ) -> Result<Option<AvailableUpdate>, JsonFetchError> {
         let api = format!("https://api.github.com/repos/{repo}/releases");
 
         let release: GithubRelease = match channel {
-            UpdateChannel::Stable => get_json(&format!("{api}/latest"))?,
+            UpdateChannel::Stable => get_json_checked(&format!("{api}/latest"))?,
             UpdateChannel::Test => {
-                let releases: Vec<GithubRelease> = get_json(&format!("{api}?per_page=20"))?;
+                let releases: Vec<GithubRelease> = get_json_checked(&format!("{api}?per_page=20"))?;
                 let tags = releases
                     .iter()
                     .filter(|r| !r.draft)
                     .map(|r| r.tag_name.as_str());
                 let newest = newest_tag(tags)
-                    .ok_or_else(|| "No published releases found.".to_string())?
+                    .ok_or_else(|| {
+                        JsonFetchError::Other("No published releases found.".to_string())
+                    })?
                     .to_string();
                 releases
                     .into_iter()
@@ -1072,23 +1157,25 @@ mod online {
             }
         };
 
-        if !is_newer_version(CURRENT_VERSION, &release.tag_name)? {
+        if !is_newer_version(CURRENT_VERSION, &release.tag_name).map_err(JsonFetchError::Other)? {
             return Ok(None);
         }
 
         let find_asset = |name: &str| release.assets.iter().find(|a| a.name == name);
-        let binary = find_asset(EXPECTED_ASSET).ok_or_else(|| {
-            format!(
-                "Release {} does not contain an installer for {} ({EXPECTED_ASSET}).",
-                release.tag_name,
-                current_arch_label()
-            )
-        })?;
+        let binary = find_asset(EXPECTED_ASSET)
+            .or_else(|| find_asset(LEGACY_EXPECTED_ASSET))
+            .ok_or_else(|| {
+                JsonFetchError::Other(format!(
+                    "Release {} does not contain an installer for {} ({EXPECTED_ASSET}).",
+                    release.tag_name,
+                    current_arch_label()
+                ))
+            })?;
         let checksums = find_asset(CHECKSUMS_ASSET).ok_or_else(|| {
-            format!(
+            JsonFetchError::Other(format!(
                 "Release {} is missing required {CHECKSUMS_ASSET} manifest.",
                 release.tag_name
-            )
+            ))
         })?;
 
         Ok(Some(AvailableUpdate {
@@ -1138,7 +1225,7 @@ mod online {
 
         // 2. Stream the binary into %TEMP% while hashing it.
         let temp = TempFile(std::env::temp_dir().join(format!(
-            "PostalPro-update-{}-{}.exe",
+            "PostalAce-update-{}-{}.exe",
             std::process::id(),
             update.version.replace(['/', '\\', ' '], "_")
         )));
@@ -1167,7 +1254,7 @@ mod online {
         if let Err(e) = self_replace::self_replace(&temp.0) {
             if !exe_path.exists() && fs::copy(&temp.0, &exe_path).is_err() {
                 return Err(format!(
-                    "Update failed and Postal Pro could not be restored ({e}). Please reinstall it from GitHub Releases."
+                    "Update failed and PostalAce could not be restored ({e}). Please reinstall it from GitHub Releases."
                 ));
             }
             return Err(format!("Failed to replace running executable: {e}"));
@@ -1183,7 +1270,7 @@ mod online {
         }
         relaunch_after_update(&exe_path, &relaunch_args).map_err(|e| {
             format!(
-                "Update installed. Please close and reopen Postal Pro (automatic restart failed: {e})."
+                "Update installed. Please close and reopen PostalAce (automatic restart failed: {e})."
             )
         })?;
         log_updater("relaunch scheduled; emitting ReadyToRestart");
@@ -1272,10 +1359,19 @@ mod online {
     /// PCs never list test builds in "What's New?".
     fn fetch_release_notes(repo: &str, current: &str) -> Option<Vec<VersionChangelog>> {
         let repo = normalize_repo(repo)?;
-        let releases: Vec<GithubRelease> = get_json(&format!(
+        let releases: Vec<GithubRelease> = match get_json_checked(&format!(
             "https://api.github.com/repos/{repo}/releases?per_page=20"
-        ))
-        .ok()?;
+        )) {
+            Ok(releases) => releases,
+            Err(JsonFetchError::NotFound(_)) => {
+                let fallback = fallback_repo_on_not_found(repo)?;
+                get_json_checked(&format!(
+                    "https://api.github.com/repos/{fallback}/releases?per_page=20"
+                ))
+                .ok()?
+            }
+            Err(_) => return None,
+        };
         Some(
             releases
                 .into_iter()
@@ -1325,7 +1421,7 @@ fn run_fetch_changelog(
 ) {
 }
 
-/// Builds the hidden PowerShell 5.1 command that waits briefly for the exiting Postal Pro
+/// Builds the hidden PowerShell 5.1 command that waits briefly for the exiting PostalAce
 /// process to release its mutex and old binary, then launches the updated executable via
 /// `-Verb RunAs` (prompting Windows UAC for Administrator privileges when executed from
 /// the user's non-elevated `explorer.exe` shell token).
@@ -1348,7 +1444,7 @@ fn build_unelevated_runas_ps_command(exe_path: &Path, args: &[&str]) -> String {
     }
 }
 
-/// Relaunches the newly replaced `PostalPro.exe` so Windows prompts the user for
+/// Relaunches the newly replaced `PostalAce.exe` so Windows prompts the user for
 /// Administrator privileges (UAC) again after the old instance exits.
 #[cfg(all(windows, feature = "online-updater"))]
 fn relaunch_after_update(exe_path: &Path, args: &[&str]) -> Result<(), String> {
@@ -1580,12 +1676,34 @@ mod tests {
 
     #[test]
     fn selects_correct_windows_asset_per_architecture() {
-        assert_eq!(ASSET_X64, "PostalPro-windows-x64.exe");
-        assert_eq!(ASSET_ARM64, "PostalPro-windows-arm64.exe");
+        assert_eq!(ASSET_X64, "PostalAce-windows-x64.exe");
+        assert_eq!(ASSET_ARM64, "PostalAce-windows-arm64.exe");
+        assert_eq!(LEGACY_ASSET_X64, "PostalPro-windows-x64.exe");
+        assert_eq!(LEGACY_ASSET_ARM64, "PostalPro-windows-arm64.exe");
         #[cfg(target_arch = "aarch64")]
-        assert_eq!(EXPECTED_ASSET, ASSET_ARM64);
+        {
+            assert_eq!(EXPECTED_ASSET, ASSET_ARM64);
+            assert_eq!(LEGACY_EXPECTED_ASSET, LEGACY_ASSET_ARM64);
+        }
         #[cfg(not(target_arch = "aarch64"))]
-        assert_eq!(EXPECTED_ASSET, ASSET_X64);
+        {
+            assert_eq!(EXPECTED_ASSET, ASSET_X64);
+            assert_eq!(LEGACY_EXPECTED_ASSET, LEGACY_ASSET_X64);
+        }
+    }
+
+    #[test]
+    fn fallback_repo_on_not_found_covers_default_repo_only() {
+        assert_eq!(
+            fallback_repo_on_not_found("KingDomino/PostalAce"),
+            Some("KingDomino/PostalPro")
+        );
+        assert_eq!(
+            fallback_repo_on_not_found("https://github.com/kingdomino/postalace/"),
+            Some("KingDomino/PostalPro")
+        );
+        assert_eq!(fallback_repo_on_not_found("KingDomino/PostalPro"), None);
+        assert_eq!(fallback_repo_on_not_found("OtherOrg/CustomRepo"), None);
     }
 
     #[test]
@@ -1660,7 +1778,7 @@ mod tests {
 
     #[test]
     fn current_changelog_is_populated() {
-        assert!(CURRENT_CHANGELOG.contains("Postal Pro"));
+        assert!(CURRENT_CHANGELOG.contains("PostalAce"));
         assert!(CHANGELOG_2_1_2.contains("Improved UNPK scanning"));
         assert!(CHANGELOG_2_1_1.contains("UI Improvements"));
         assert!(CHANGELOG_2_1_0.contains("What's New?"));
@@ -1800,17 +1918,17 @@ mod tests {
     #[test]
     fn unelevated_runas_ps_command_escapes_quotes_and_formats_args() {
         let cmd = build_unelevated_runas_ps_command(
-            Path::new(r"C:\Users\O'Brien\AppData\Local\PostalPro\PostalPro.exe"),
+            Path::new(r"C:\Users\O'Brien\AppData\Local\PostalAce\PostalAce.exe"),
             &["--just-updated"],
         );
         assert!(cmd.contains("Start-Sleep -Milliseconds 600;"));
         assert!(
-            cmd.contains(r"-FilePath 'C:\Users\O''Brien\AppData\Local\PostalPro\PostalPro.exe'")
+            cmd.contains(r"-FilePath 'C:\Users\O''Brien\AppData\Local\PostalAce\PostalAce.exe'")
         );
         assert!(cmd.contains("-ArgumentList @('--just-updated') -Verb RunAs"));
 
         let multi = build_unelevated_runas_ps_command(
-            Path::new(r"C:\PostalPro\PostalPro.exe"),
+            Path::new(r"C:\PostalAce\PostalAce.exe"),
             &["--just-updated", "--portable"],
         );
         assert!(multi.contains("-ArgumentList @('--just-updated','--portable') -Verb RunAs"));
@@ -1829,7 +1947,7 @@ mod tests {
         let r_clone = Arc::clone(&restarted);
 
         let (ctrl, cmd_rx) = UpdateController::new_for_test(
-            "KingDomino/PostalPro".to_string(),
+            "KingDomino/PostalAce".to_string(),
             UpdateChannel::Stable,
             true,
             UpdateHooks {
@@ -1847,9 +1965,9 @@ mod tests {
         );
 
         let update = AvailableUpdate {
-            version: "0.1.3".to_string(),
+            version: "0.1.4".to_string(),
             asset_name: ASSET_X64.to_string(),
-            asset_url: "https://example.invalid/PostalPro.exe".to_string(),
+            asset_url: "https://example.invalid/PostalAce.exe".to_string(),
             checksums_url: "https://example.invalid/checksums.txt".to_string(),
             release_notes: Some("Fixed updater".to_string()),
         };
@@ -1858,20 +1976,20 @@ mod tests {
         ctrl.inner
             .apply_event(UpdateEvent::Available(update.clone()));
         assert_eq!(ctrl.snapshot().phase, UpdatePhase::Available);
-        assert_eq!(notified.lock().unwrap().as_slice(), &["0.1.3"]);
+        assert_eq!(notified.lock().unwrap().as_slice(), &["0.1.4"]);
         assert_eq!(
             banners.lock().unwrap().last(),
             Some(&UpdateBannerVisual::Available {
-                version: "0.1.3".to_string()
+                version: "0.1.4".to_string()
             })
         );
 
         // 2. Clicking green banner queues UpdateCommand::Install directly; duplicate clicks ignored.
-        assert_eq!(ctrl.start_install().as_deref(), Some("0.1.3"));
+        assert_eq!(ctrl.start_install().as_deref(), Some("0.1.4"));
         assert_eq!(ctrl.start_install(), None);
         assert!(matches!(
             cmd_rx.try_recv(),
-            Ok(UpdateCommand::Install(u)) if u.version == "0.1.3"
+            Ok(UpdateCommand::Install(u)) if u.version == "0.1.4"
         ));
 
         // 3. A racing background check must NOT overwrite install state.
@@ -1911,11 +2029,11 @@ mod tests {
         assert_eq!(
             banners.lock().unwrap().last(),
             Some(&UpdateBannerVisual::Failed {
-                version: "0.1.3".to_string()
+                version: "0.1.4".to_string()
             })
         );
 
-        assert_eq!(ctrl.start_install().as_deref(), Some("0.1.3"));
+        assert_eq!(ctrl.start_install().as_deref(), Some("0.1.4"));
         assert!(matches!(cmd_rx.try_recv(), Ok(UpdateCommand::Install(_))));
 
         // 6. Verify + ReadyToRestart fire restart hook directly off the UI thread.
@@ -1923,7 +2041,7 @@ mod tests {
         assert_eq!(
             banners.lock().unwrap().last(),
             Some(&UpdateBannerVisual::Verifying {
-                version: "0.1.3".to_string()
+                version: "0.1.4".to_string()
             })
         );
         ctrl.inner.apply_event(UpdateEvent::ReadyToRestart);
@@ -1932,7 +2050,7 @@ mod tests {
         assert_eq!(
             banners.lock().unwrap().last(),
             Some(&UpdateBannerVisual::Restarting {
-                version: "0.1.3".to_string()
+                version: "0.1.4".to_string()
             })
         );
     }
@@ -1940,21 +2058,21 @@ mod tests {
     #[test]
     fn replace_executable_in_place_swaps_atomically_and_keeps_backup() {
         let dir =
-            std::env::temp_dir().join(format!("postalpro_replace_exe_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("postalace_replace_exe_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let target = dir.join("PostalPro.exe");
+        let target = dir.join("PostalAce.exe");
         let verified_new = dir.join("downloaded.exe");
-        fs::write(&target, b"old-v0.1.1-binary").unwrap();
-        fs::write(&verified_new, b"new-v0.1.3-binary").unwrap();
+        fs::write(&target, b"old-v0.1.3-binary").unwrap();
+        fs::write(&verified_new, b"new-v0.1.4-binary").unwrap();
 
         replace_executable_in_place(&target, &verified_new).expect("replace should succeed");
 
-        assert_eq!(fs::read(&target).unwrap(), b"new-v0.1.3-binary");
-        let backup = dir.join(format!("PostalPro.exe.old.{}", std::process::id()));
-        assert_eq!(fs::read(&backup).unwrap(), b"old-v0.1.1-binary");
-        let staged = dir.join(format!("PostalPro.exe.new.{}", std::process::id()));
+        assert_eq!(fs::read(&target).unwrap(), b"new-v0.1.4-binary");
+        let backup = dir.join(format!("PostalAce.exe.old.{}", std::process::id()));
+        assert_eq!(fs::read(&backup).unwrap(), b"old-v0.1.3-binary");
+        let staged = dir.join(format!("PostalAce.exe.new.{}", std::process::id()));
         assert!(!staged.exists());
 
         let _ = fs::remove_dir_all(&dir);

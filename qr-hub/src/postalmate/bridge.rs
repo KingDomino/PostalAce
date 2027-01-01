@@ -1270,7 +1270,7 @@ pub fn set_edit_text(edit: HWND, text: &str) {
     }
 }
 
-/// Ensures the Postal Pro window has `WS_EX_TOOLWINDOW` and NOT `WS_EX_APPWINDOW` so it
+/// Ensures the PostalAce window has `WS_EX_TOOLWINDOW` and NOT `WS_EX_APPWINDOW` so it
 /// never appears in the Windows taskbar or Alt+Tab.
 pub fn apply_ephemeral_tool_window_style(target: HWND) {
     if target.0.is_null() || unsafe { !IsWindow(target).as_bool() } {

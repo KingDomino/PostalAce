@@ -24,7 +24,7 @@ const WINDOW_BORDER_COLOR: Color32 = Color32::from_rgb(0xcf, 0xd6, 0xdf);
 
 /// Renders the borderless window chrome, 8-way resize hit-testing, and outer hairline border.
 /// Returns `true` if the user clicked the top-right close button (so the caller can hide the
-/// window to the system tray instead of terminating Postal Pro).
+/// window to the system tray instead of terminating PostalAce).
 pub(super) fn show(ctx: &egui::Context, title: &str) -> bool {
     let mut close_clicked = false;
     let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -66,7 +66,7 @@ pub(super) fn show(ctx: &egui::Context, title: &str) -> bool {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
             }
 
-            // Left: compact vector Postal Pro mark + title.
+            // Left: compact vector PostalAce mark + title.
             let brand_rect = drag_rect.shrink2(Vec2::new(10.0, 0.0));
             ui.allocate_new_ui(
                 egui::UiBuilder::new()

@@ -1,6 +1,6 @@
 //! Native Win32 GDI `WS_EX_NOACTIVATE` button placed in the open white space below the
 //! 5 pre-existing buttons on PostalMate's `TFormMainShip` -> "Other Activities" tab so
-//! staff can open Postal Pro Settings without cluttering daily counter screens.
+//! staff can open PostalAce Settings without cluttering daily counter screens.
 
 use std::cell::RefCell;
 
@@ -113,8 +113,8 @@ impl SettingsButtonWindow {
     pub fn create() -> Option<Self> {
         let hwnd = unsafe {
             create_overlay_window(
-                "PostalProSettingsBtnClass",
-                "Postal Pro Settings Button",
+                "PostalAceSettingsBtnClass",
+                "PostalAce Settings Button",
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 SETTINGS_BTN_WIDTH,
                 SETTINGS_BTN_HEIGHT,
@@ -353,7 +353,7 @@ unsafe fn paint_settings_btn(dc: HDC, rt: &SettingsBtnRuntime, w: i32, h: i32) {
     };
     draw_text(
         dc,
-        "Postal Pro Settings",
+        "PostalAce Settings",
         &mut top_r,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );

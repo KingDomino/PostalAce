@@ -214,8 +214,8 @@ impl HudWindow {
     pub fn create() -> Option<Self> {
         let hwnd = unsafe {
             create_overlay_window(
-                "PostalProDropOffHudClass",
-                "Postal Pro Drop-Off HUD",
+                "PostalAceDropOffHudClass",
+                "PostalAce Drop-Off HUD",
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 768,
                 86,

@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $rustDir = Join-Path $root 'qr-hub'
 $distDir = Join-Path $root 'dist'
-$outExe = Join-Path $distDir 'PostalPro.exe'
+$outExe = Join-Path $distDir 'PostalAce.exe'
 
 $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
 $mingwBin = Join-Path $env:LOCALAPPDATA 'llvm-mingw\bin'
@@ -18,19 +18,19 @@ New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
 Push-Location $rustDir
 try {
-    Write-Host "Running Postal Pro unit tests..."
+    Write-Host "Running PostalAce unit tests..."
     & cargo test
     if ($LASTEXITCODE -ne 0) {
         throw "cargo test failed with exit code $LASTEXITCODE"
     }
 
-    Write-Host "Building PostalPro.exe (release)..."
+    Write-Host "Building PostalAce.exe (release)..."
     & cargo build --release
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build --release failed with exit code $LASTEXITCODE"
     }
 
-    $builtExe = Join-Path $rustDir 'target\release\PostalPro.exe'
+    $builtExe = Join-Path $rustDir 'target\release\PostalAce.exe'
     Copy-Item -Force $builtExe $outExe
 }
 finally {

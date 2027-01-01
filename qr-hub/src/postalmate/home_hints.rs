@@ -30,9 +30,9 @@ use crate::postalmate::gdi_util::{
 /// overlay appears/disappears within ~1ms instead of waiting for the 75ms poll timer.
 pub const WM_SYNC_HOME_HINTS: u32 = WM_APP + 0x31;
 
-/// Shortcut keybind for our own `"Postal Pro Settings"` overlay button on Other Activities.
-pub const VK_POSTALPRO_SETTINGS_SHORTCUT: u16 = 0x53; // 'S'
-pub const POSTALPRO_SETTINGS_SHORTCUT_LABEL: &str = "Ctrl+S";
+/// Shortcut keybind for our own `"PostalAce Settings"` overlay button on Other Activities.
+pub const VK_POSTALACE_SETTINGS_SHORTCUT: u16 = 0x53; // 'S'
+pub const POSTALACE_SETTINGS_SHORTCUT_LABEL: &str = "Ctrl+S";
 
 const HTTRANSPARENT: isize = -1;
 const TRANSPARENT_COLOR_KEY: u32 = rgb(255, 0, 255);
@@ -254,7 +254,7 @@ pub fn build_passive_home_hint_badge(rect: RECT) -> HintBadge {
 }
 
 /// Builds the full list of Home Screen shortcut badges for the active tab, tab list,
-/// footer buttons, and optional Postal Pro Settings button.
+/// footer buttons, and optional PostalAce Settings button.
 pub fn build_home_hint_badges(
     tab_list: Option<(RECT, usize, Option<usize>, usize, i32)>,
     action_buttons: &[(&str, RECT)],
@@ -301,8 +301,8 @@ pub fn build_home_hint_badges(
 
     if let Some(rect) = settings_btn_rect {
         badges.push(HintBadge {
-            rect: button_badge_rect(rect, POSTALPRO_SETTINGS_SHORTCUT_LABEL),
-            label: POSTALPRO_SETTINGS_SHORTCUT_LABEL.to_string(),
+            rect: button_badge_rect(rect, POSTALACE_SETTINGS_SHORTCUT_LABEL),
+            label: POSTALACE_SETTINGS_SHORTCUT_LABEL.to_string(),
             style: HintBadgeStyle::Action,
         });
     }
@@ -462,8 +462,8 @@ impl HomeHintsWindow {
     pub fn create() -> Option<Self> {
         unsafe {
             let hwnd = create_overlay_window(
-                "PostalProHomeHintsClass",
-                "Postal Pro Home Shortcuts",
+                "PostalAceHomeHintsClass",
+                "PostalAce Home Shortcuts",
                 WS_EX_LAYERED
                     | WS_EX_TRANSPARENT
                     | WS_EX_NOACTIVATE
@@ -562,14 +562,14 @@ unsafe fn paint_home_hints(hdc: HDC, w: i32, h: i32, rt: &HomeHintsRuntime) {
                 7,
             ),
             HintBadgeStyle::Tab => (
-                rgb(15, 37, 68),   // Postal Pro deep navy
+                rgb(15, 37, 68),   // PostalAce deep navy
                 rgb(96, 165, 250), // crisp sky blue border
                 rgb(255, 255, 255),
                 rt.font_badge,
                 7,
             ),
             HintBadgeStyle::Action => (
-                rgb(15, 37, 68),    // Postal Pro deep navy
+                rgb(15, 37, 68),    // PostalAce deep navy
                 rgb(147, 197, 253), // bright keycap rim
                 rgb(255, 255, 255),
                 rt.font_badge,
@@ -687,7 +687,7 @@ mod tests {
             used_vks.insert(home_button_shortcut(tab, "P.O.S.").unwrap().0);
             used_vks.insert(home_button_shortcut(tab, "Help").unwrap().0);
             if tab == "Other Activities" {
-                used_vks.insert(VK_POSTALPRO_SETTINGS_SHORTCUT);
+                used_vks.insert(VK_POSTALACE_SETTINGS_SHORTCUT);
             }
             for &(caption, expected_vk, expected_label) in buttons {
                 let (vk, label) = home_button_shortcut(tab, caption)

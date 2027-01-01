@@ -1,4 +1,4 @@
-//! Core library for Postal Pro — PostalMate Companion & QR Hub.
+//! Core library for PostalAce — PostalMate Companion & QR Hub.
 //!
 //! Exposes pure domain logic, QR encoding & animation math, persistent configuration,
 //! clipboard retry helper, Win32/cross-platform thermal printing, PostalMate automation,

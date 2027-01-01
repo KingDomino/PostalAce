@@ -27,7 +27,7 @@ pub(super) enum SettingsTab {
     Updates,
 }
 
-/// Renders Postal Pro Settings as a clean standalone full-window page (completely
+/// Renders PostalAce Settings as a clean standalone full-window page (completely
 /// decoupled from QR Hub so opening Settings never shows the QR scanner UI behind it).
 pub(super) fn show_standalone(app: &mut ScannerApp, ctx: &egui::Context, now: Instant) {
     let mut should_close = false;
@@ -63,7 +63,7 @@ pub(super) fn show_standalone(app: &mut ScannerApp, ctx: &egui::Context, now: In
                     .on_hover_text(err.as_str());
                 } else {
                     ui.add(label(
-                        format!("Postal Pro v{CURRENT_VERSION}"),
+                        format!("PostalAce v{CURRENT_VERSION}"),
                         font_regular(11.0),
                         MUTED,
                     ));
@@ -95,7 +95,7 @@ pub(super) fn show_standalone(app: &mut ScannerApp, ctx: &egui::Context, now: In
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 
-            ui.add(label("Postal Pro Settings", font_bold(19.0), NAVY));
+            ui.add(label("PostalAce Settings", font_bold(19.0), NAVY));
             settings_tab_bar(ui, &mut app.settings_tab);
             ui.add(egui::Separator::default().spacing(6.0));
 
@@ -123,7 +123,7 @@ pub(super) fn show_standalone(app: &mut ScannerApp, ctx: &egui::Context, now: In
     }
 }
 
-/// Renders the centered Postal Pro Settings modal with clean tabbed sections so rare
+/// Renders the centered PostalAce Settings modal with clean tabbed sections so rare
 /// configuration and screen automations never clutter daily counter workflows.
 pub(super) fn show(app: &mut ScannerApp, ctx: &egui::Context, now: Instant) {
     let mut should_close = false;
@@ -143,7 +143,7 @@ pub(super) fn show(app: &mut ScannerApp, ctx: &egui::Context, now: Instant) {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 
             ui.horizontal(|ui| {
-                ui.add(label("Postal Pro Settings", font_bold(18.0), NAVY));
+                ui.add(label("PostalAce Settings", font_bold(18.0), NAVY));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if close_icon_button(ui, 26.0, MUTED, GRAY_150)
                         .on_hover_text("Close (Esc)")
@@ -608,7 +608,7 @@ fn postalmate_section(app: &mut ScannerApp, ui: &mut Ui, changed: &mut bool) {
         if ui
             .checkbox(
                 &mut app.config.postalmate.show_other_activities_settings_button,
-                "Show 'Postal Pro Settings' button on Other Activities tab",
+                "Show 'PostalAce Settings' button on Other Activities tab",
             )
             .changed()
         {
@@ -721,7 +721,7 @@ fn postalmate_section(app: &mut ScannerApp, ui: &mut Ui, changed: &mut bool) {
                         "CashMate POS",
                         "Ctrl+S Ship \u{2022} Ctrl+M Mailbox \u{2022} Ctrl+Enter Total (hold Ctrl)",
                     ),
-                    ("F3", "Toggle Postal Pro (QR Hub) \u{2194} PostalMate"),
+                    ("F3", "Toggle PostalAce (QR Hub) \u{2194} PostalMate"),
                     (
                         "Ctrl+Enter",
                         "Record & Print immediately (skips email popup)",
@@ -939,7 +939,7 @@ fn updates_section(
     if cfg!(windows) {
         let location_text = installer::install_dir()
             .map(|p| format!("Install folder: {}", p.display()))
-            .unwrap_or_else(|| "Install folder: %LOCALAPPDATA%\\PostalPro".to_string());
+            .unwrap_or_else(|| "Install folder: %LOCALAPPDATA%\\PostalAce".to_string());
         ui.add(label(location_text, font_regular(11.0), MUTED).truncate());
     }
 

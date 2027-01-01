@@ -1,4 +1,4 @@
-//! Shared Win32 GDI overlay window primitives used by Postal Pro's `WS_EX_NOACTIVATE`
+//! Shared Win32 GDI overlay window primitives used by PostalAce's `WS_EX_NOACTIVATE`
 //! overlays (`hud`, `pmtools_btn`, `qr_alias_btn`, `settings_btn`, `update_banner`,
 //! `home_hints`).
 
